@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -405,9 +406,73 @@ async function waitForUrl(url, timeoutMs = 30000) {
   throw new Error(`Timed out waiting for dev server at ${url}`);
 }
 
+function cacheDir() {
+  return path.resolve(process.env.MANTIS_CACHE_DIR || path.join(os.homedir(), '.mantis', 'cache'));
+}
+
+function cargoTargetDir() {
+  return path.resolve(process.env.CARGO_TARGET_DIR || path.join(cacheDir(), 'target'));
+}
+
+async function prepareNativeCache(generated, profile) {
+  const root = cacheDir();
+  const target = cargoTargetDir();
+  await fs.mkdir(root, { recursive: true });
+  await fs.mkdir(target, { recursive: true });
+
+  const lockDest = path.join(generated, 'src-tauri', 'Cargo.lock');
+  const lockCache = path.join(root, 'Cargo.lock');
+  if (!(await exists(lockDest)) && await exists(lockCache)) {
+    await fs.copyFile(lockCache, lockDest);
+  }
+
+  const triple = hostTriple();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const versoName = `versoview-${triple}${ext}`;
+  const versoDestDir = path.join(generated, 'src-tauri', 'versoview');
+  const versoCacheDir = path.join(root, 'versoview');
+  if (!(await exists(path.join(versoDestDir, versoName))) && await exists(path.join(versoCacheDir, versoName))) {
+    await fs.mkdir(versoDestDir, { recursive: true });
+    await fs.copyFile(path.join(versoCacheDir, versoName), path.join(versoDestDir, versoName));
+    if (await exists(path.join(versoCacheDir, 'versoview-version.txt'))) {
+      await fs.copyFile(path.join(versoCacheDir, 'versoview-version.txt'), path.join(versoDestDir, 'versoview-version.txt'));
+    }
+  }
+
+  if (!(await exists(path.join(target, profile)))) {
+    console.log(`Mantis: warming ${profile} native cache in ${target} (reused across projects)`);
+  }
+  return target;
+}
+
+async function persistNativeCache(generated) {
+  const root = cacheDir();
+  await fs.mkdir(root, { recursive: true });
+
+  const lockSrc = path.join(generated, 'src-tauri', 'Cargo.lock');
+  const lockCache = path.join(root, 'Cargo.lock');
+  if (await exists(lockSrc) && !(await exists(lockCache))) {
+    await fs.copyFile(lockSrc, lockCache);
+  }
+
+  const triple = hostTriple();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const versoName = `versoview-${triple}${ext}`;
+  const versoSrcDir = path.join(generated, 'src-tauri', 'versoview');
+  const versoCacheDir = path.join(root, 'versoview');
+  if (await exists(path.join(versoSrcDir, versoName)) && !(await exists(path.join(versoCacheDir, versoName)))) {
+    await fs.mkdir(versoCacheDir, { recursive: true });
+    await fs.copyFile(path.join(versoSrcDir, versoName), path.join(versoCacheDir, versoName));
+    if (await exists(path.join(versoSrcDir, 'versoview-version.txt'))) {
+      await fs.copyFile(path.join(versoSrcDir, 'versoview-version.txt'), path.join(versoCacheDir, 'versoview-version.txt'));
+    }
+  }
+}
+
 async function dev(projectInput, options = {}) {
   const devtoolsPort = validateDevtoolsPort(options.devtoolsPort ?? 9222);
   const prepared = await prepare(projectInput, { mode: 'dev', url: options.url, devtoolsPort });
+  const targetDir = await prepareNativeCache(prepared.generated, 'debug');
   const cli = require.resolve('@tauri-apps/cli/tauri.js');
   let devServer = null;
   if (prepared.devCommand) {
@@ -421,8 +486,12 @@ async function dev(projectInput, options = {}) {
       await waitForUrl(prepared.devUrl);
     }
     console.log(`Mantis: starting desktop dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''} with devtools port ${devtoolsPort}`);
-    await run(process.execPath, [cli, 'dev'], prepared.generated, { MANTIS_DEVTOOLS_PORT: String(devtoolsPort) });
+    await run(process.execPath, [cli, 'dev'], prepared.generated, {
+      MANTIS_DEVTOOLS_PORT: String(devtoolsPort),
+      CARGO_TARGET_DIR: targetDir,
+    });
   } finally {
+    await persistNativeCache(prepared.generated).catch(() => {});
     if (devServer && !devServer.killed) devServer.kill();
   }
 }
@@ -440,11 +509,16 @@ async function build(projectInput, outOrOptions) {
     throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
   }
   const prepared = await prepare(project);
+  const targetDir = await prepareNativeCache(generated, 'release');
+  const bundleDir = path.join(targetDir, 'release', 'bundle');
+  await fs.rm(bundleDir, { recursive: true, force: true });
   const cli = require.resolve('@tauri-apps/cli/tauri.js');
   const bundle = resolveBundles(options.bundles, prepared.config.bundles);
   console.log(`Mantis: packaging ${process.platform} desktop app (${bundle})`);
-  await run(process.execPath, [cli, 'build', '--bundles', bundle], generated);
-  const source = path.join(generated, 'src-tauri', 'target', 'release', 'bundle');
+  await run(process.execPath, [cli, 'build', '--bundles', bundle], generated, { CARGO_TARGET_DIR: targetDir });
+  await persistNativeCache(generated);
+  const fallbackBundleDir = path.join(generated, 'src-tauri', 'target', 'release', 'bundle');
+  const source = (await exists(bundleDir)) ? bundleDir : fallbackBundleDir;
   if (!(await exists(source))) throw new Error(`Build finished without a bundle at ${source}`);
   if (await exists(out) && !(await exists(path.join(out, '.mantis-output')))) {
     throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
@@ -467,16 +541,9 @@ async function findPackagedExecutable(project, out) {
       }
     }
   }
-  const releaseExe = path.join(
-    project,
-    '.mantis',
-    'generated',
-    'src-tauri',
-    'target',
-    'release',
-    process.platform === 'win32' ? 'mantis_generated.exe' : 'mantis_generated'
-  );
-  if (await exists(releaseExe)) return releaseExe;
+  const exeName = process.platform === 'win32' ? 'mantis_generated.exe' : 'mantis_generated';
+  const localReleaseExe = path.join(project, '.mantis', 'generated', 'src-tauri', 'target', 'release', exeName);
+  if (await exists(localReleaseExe)) return localReleaseExe;
   return null;
 }
 

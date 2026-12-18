@@ -240,12 +240,17 @@ test('findPackagedExecutable locates macOS .app binary or release binary', async
   const project = await fixture({
     'mantis-dist/macos/Demo.app/Contents/MacOS/mantis_generated': '#!/bin/sh\n',
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
+  const emptyProject = await fixture({ 'index.html': '<h1>No build</h1>' });
+  t.after(() => Promise.all([
+    fs.rm(project, { recursive: true, force: true }),
+    fs.rm(emptyProject, { recursive: true, force: true }),
+  ]));
   const found = await findPackagedExecutable(project, path.join(project, 'mantis-dist'));
   if (process.platform === 'darwin') {
     assert.equal(found, path.join(project, 'mantis-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'mantis_generated'));
   } else {
     assert.equal(found, null);
   }
+  assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'mantis-dist')), null);
 });
 
