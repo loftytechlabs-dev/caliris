@@ -1,0 +1,17 @@
+{
+  "name": "Mantis Notes",
+  "version": "0.1.0",
+  "identifier": "app.mantis.notes",
+  "window": {
+    "title": "Mantis Notes",
+    "width": 1080,
+    "height": 720,
+    "minWidth": 680,
+    "minHeight": 460,
+    "resizable": true
+  },
+  "backend": {
+    "entry": "server.js",
+    "assets": ["public"]
+  }
+}

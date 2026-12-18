@@ -1,0 +1,40 @@
+name: Verify Mantis packages
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libx11-dev libxkbcommon-x11-dev lld
+      - run: npm ci
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+      - run: node bin/mantis.cjs build examples/plain
+      - run: node bin/mantis.cjs build examples/react-vite
+      - run: node bin/mantis.cjs build examples/express
+      - run: npm pack --pack-destination .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mantis-examples-${{ matrix.os }}
+          path: |
+            examples/plain/mantis-dist/
+            examples/react-vite/mantis-dist/
+            examples/express/mantis-dist/
+            mantis-desktop-*.tgz

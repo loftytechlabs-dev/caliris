@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+mantis-dist/
+.mantis/
+.DS_Store
+runtime/src-tauri/target/
+runtime/src-tauri/versoview/
+mantis-desktop-*.tgz

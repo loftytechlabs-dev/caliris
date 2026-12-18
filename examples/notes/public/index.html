@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mantis Notes</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar" id="drag-region">
+      <div class="brand">
+        <span class="badge">M</span>
+        <strong>Mantis Notes</strong>
+      </div>
+      <div class="window-controls">
+        <button id="btn-new" class="primary" type="button">+ New Note</button>
+        <button id="btn-min" type="button" title="Minimize">_</button>
+        <button id="btn-max" type="button" title="Maximize">[]</button>
+        <button id="btn-full" type="button" title="Toggle Fullscreen">Full</button>
+        <button id="btn-close" class="danger" type="button" title="Close">X</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <input id="search" type="search" placeholder="Search notes..." />
+        <ul id="note-list" class="note-list"></ul>
+      </aside>
+
+      <main class="editor">
+        <div class="editor-head">
+          <input id="note-title" type="text" placeholder="Note title" />
+          <div class="mode-switch" role="group" aria-label="Editor view">
+            <button id="mode-edit" type="button">Edit</button>
+            <button id="mode-split" type="button" class="active">Split</button>
+            <button id="mode-preview" type="button">Preview</button>
+          </div>
+          <button id="btn-delete" class="danger" type="button">Delete</button>
+        </div>
+        <div id="editor-panes" class="editor-panes split">
+          <textarea id="note-body" placeholder="Write Markdown here..."></textarea>
+          <article id="note-preview" class="preview"></article>
+        </div>
+        <footer class="statusbar">
+          <span id="status-save">Ready</span>
+          <span id="status-stats">0 words</span>
+          <span id="status-runtime">Web preview</span>
+        </footer>
+      </main>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
