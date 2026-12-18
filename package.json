@@ -12,7 +12,6 @@
     "mantis": "bin/mantis.cjs"
   },
   "scripts": {
-    "postinstall": "node bin/mantis.cjs setup --best-effort",
     "test": "node --test test/*.test.cjs"
   },
   "files": ["bin/", "src/", "assets/", "templates/", "README.md", "RELEASE.md", "LICENSE"],

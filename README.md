@@ -16,14 +16,15 @@ From a plain HTML/CSS/JS folder, a Vite/React/Vue project, or a Node web server 
 npx github:loftytechlabs-dev/mantis build
 ```
 
-Or install globally from GitHub (automatically downloads Verso and warms the shared native build cache in `~/.mantis/cache` via `postinstall` when Rust/Cargo is available):
+Or install globally from GitHub, then run `mantis setup` once to pre-download Verso and warm the shared native cache in `~/.mantis/cache`:
 
 ```sh
 npm install -g github:loftytechlabs-dev/mantis
+mantis setup
 mantis build
 ```
 
-*(If you installed Rust after Mantis, run `mantis setup` once to pre-download Verso and warm the shared cache.)*
+*(If you skip `mantis setup`, your first `mantis dev` or `mantis build` warms `~/.mantis/cache` automatically.)*
 
 Mantis installs missing project dependencies, runs the project's build script when present, then creates an app for the current operating system in `mantis-dist/`. For frontend-only projects, it looks for `dist/index.html`, `build/index.html`, `out/index.html`, or a root `index.html`. For Express, Fastify, or Koa projects, it detects a common server entry and bundles that server into the app.
 
