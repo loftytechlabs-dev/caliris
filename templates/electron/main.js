@@ -6,7 +6,7 @@ const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray } = require('electron');
 
 const runtime = JSON.parse(fs.readFileSync(path.join(__dirname, 'mantis.runtime.json'), 'utf8'));
 
@@ -42,7 +42,54 @@ const MIME_TYPES = {
 let mainWindow = null;
 let staticServer = null;
 let backendChild = null;
+let tray = null;
 let appOrigin = null;
+let isQuitting = false;
+let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+let latestUpdateInfo = null;
+
+function extractDeepLinkFromArgv(argv) {
+  if (!runtime.protocol || !Array.isArray(argv)) return null;
+  const prefix = `${runtime.protocol}://`;
+  return argv.find((arg) => typeof arg === 'string' && arg.startsWith(prefix)) || null;
+}
+
+function handleDeepLink(url) {
+  if (!url) return;
+  pendingDeepLink = url;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('mantis:open-url', url);
+  }
+}
+
+if (runtime.singleInstance || runtime.protocol) {
+  const locked = app.requestSingleInstanceLock();
+  if (!locked) {
+    app.quit();
+    process.exit(0);
+  }
+  app.on('second-instance', (_event, argv) => {
+    const deepLink = extractDeepLinkFromArgv(argv);
+    if (deepLink) {
+      handleDeepLink(deepLink);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+if (runtime.protocol) {
+  app.setAsDefaultProtocolClient(runtime.protocol);
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    handleDeepLink(url);
+  });
+}
 
 function isAllowedOrigin(targetUrl) {
   if (!targetUrl || targetUrl === 'about:blank') return true;
@@ -185,6 +232,109 @@ function stopBackend() {
   }
 }
 
+function storeFilePath() {
+  return path.join(app.getPath('userData'), 'mantis-store.json');
+}
+
+async function readStore() {
+  try {
+    const raw = await fsp.readFile(storeFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeStore(data) {
+  const file = storeFilePath();
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(data, null, 2));
+  await fsp.rename(tmp, file);
+}
+
+function compareSemver(a, b) {
+  const pa = String(a).replace(/^v/i, '').split(/[-+]/)[0].split('.').map(Number);
+  const pb = String(b).replace(/^v/i, '').split(/[-+]/)[0].split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function checkForUpdates() {
+  if (!runtime.updater) {
+    return { configured: false, available: false, currentVersion: runtime.version };
+  }
+  const url = runtime.updater.github
+    ? `https://api.github.com/repos/${runtime.updater.github}/releases/latest`
+    : runtime.updater.url;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': `${runtime.name}/${runtime.version}`, Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error(`Update check failed with HTTP ${res.status}`);
+  const data = await res.json();
+  const latestVersion = String(data.tag_name || data.version || '').replace(/^v/i, '');
+  const available = Boolean(latestVersion) && compareSemver(latestVersion, runtime.version) > 0;
+  latestUpdateInfo = {
+    configured: true,
+    available,
+    currentVersion: runtime.version,
+    latestVersion: latestVersion || runtime.version,
+    releaseUrl: data.html_url || data.url || null,
+    notes: data.body || data.notes || '',
+  };
+  if (available && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('mantis:update-available', latestUpdateInfo);
+  }
+  return latestUpdateInfo;
+}
+
+function setupDefaultMenu() {
+  if (process.platform === 'darwin') {
+    const template = [
+      { role: 'appMenu' },
+      { role: 'editMenu' },
+      { role: 'windowMenu' },
+    ];
+    if (runtime.devMode || process.env.MANTIS_DEV_MODE === '1') {
+      template.splice(2, 0, { role: 'viewMenu' });
+    }
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  } else if (!runtime.devMode && process.env.MANTIS_DEV_MODE !== '1') {
+    Menu.setApplicationMenu(null);
+  }
+}
+
+function setupTray() {
+  if (!runtime.tray?.enabled) return;
+  const iconFile = path.join(__dirname, runtime.tray.icon ? 'tray-icon.png' : 'icon.png');
+  if (!fs.existsSync(iconFile)) return;
+  let img = nativeImage.createFromPath(iconFile);
+  if (process.platform === 'darwin') {
+    img = img.resize({ width: 18, height: 18 });
+  }
+  tray = new Tray(img);
+  tray.setToolTip(runtime.tray.tooltip || runtime.name);
+  const toggleWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isVisible()) {
+      mainWindow.hide();
+    } else {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  };
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: `Show / Hide ${runtime.name}`, click: toggleWindow },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
+  ]));
+  tray.on('click', toggleWindow);
+}
+
 function registerIpc() {
   const assertTrusted = (event) => {
     const frameUrl = event.senderFrame?.url || '';
@@ -203,8 +353,14 @@ function registerIpc() {
     };
   });
 
+  ipcMain.handle('mantis:app:getLaunchUrl', (event) => {
+    assertTrusted(event);
+    return pendingDeepLink;
+  });
+
   ipcMain.handle('mantis:app:quit', (event) => {
     assertTrusted(event);
+    isQuitting = true;
     app.quit();
   });
 
@@ -302,6 +458,56 @@ function registerIpc() {
     }
     return shell.openExternal(parsed.toString());
   });
+
+  ipcMain.handle('mantis:store:get', async (event, key) => {
+    assertTrusted(event);
+    const data = await readStore();
+    return Object.prototype.hasOwnProperty.call(data, String(key)) ? data[String(key)] : null;
+  });
+
+  ipcMain.handle('mantis:store:set', async (event, key, value) => {
+    assertTrusted(event);
+    const data = await readStore();
+    data[String(key)] = value;
+    await writeStore(data);
+    return true;
+  });
+
+  ipcMain.handle('mantis:store:delete', async (event, key) => {
+    assertTrusted(event);
+    const data = await readStore();
+    delete data[String(key)];
+    await writeStore(data);
+    return true;
+  });
+
+  ipcMain.handle('mantis:store:clear', async (event) => {
+    assertTrusted(event);
+    await writeStore({});
+    return true;
+  });
+
+  ipcMain.handle('mantis:store:keys', async (event) => {
+    assertTrusted(event);
+    return Object.keys(await readStore());
+  });
+
+  ipcMain.handle('mantis:store:all', async (event) => {
+    assertTrusted(event);
+    return readStore();
+  });
+
+  ipcMain.handle('mantis:updater:check', async (event) => {
+    assertTrusted(event);
+    return checkForUpdates();
+  });
+
+  ipcMain.handle('mantis:updater:openDownload', async (event) => {
+    assertTrusted(event);
+    if (!latestUpdateInfo?.releaseUrl) return false;
+    await shell.openExternal(latestUpdateInfo.releaseUrl);
+    return true;
+  });
 }
 
 async function createWindow() {
@@ -337,6 +543,13 @@ async function createWindow() {
   setTimeout(() => {
     if (!win.isDestroyed() && !win.isVisible()) win.show();
   }, 1500).unref();
+
+  win.on('close', (event) => {
+    if (runtime.tray?.enabled && runtime.tray?.hideOnClose && !isQuitting) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
 
   win.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedOrigin(url)) event.preventDefault();
@@ -391,26 +604,37 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin' && fs.existsSync(path.join(__dirname, 'icon.png'))) {
     try { app.dock.setIcon(path.join(__dirname, 'icon.png')); } catch {}
   }
-  if (!runtime.devMode && process.env.MANTIS_DEV_MODE !== '1' && process.platform !== 'darwin') {
-    Menu.setApplicationMenu(null);
-  }
+  setupDefaultMenu();
+  setupTray();
   registerIpc();
   await createWindow();
+  if (runtime.updater?.autoCheck) {
+    checkForUpdates().catch(() => {});
+  }
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
   });
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && !runtime.tray?.enabled) app.quit();
 });
-app.on('before-quit', stopBackend);
+app.on('before-quit', () => {
+  isQuitting = true;
+  stopBackend();
+});
 app.on('will-quit', () => {
+  isQuitting = true;
   stopBackend();
   if (staticServer) {
     try { staticServer.close(); } catch {}
     staticServer = null;
   }
 });
-process.on('SIGINT', () => { stopBackend(); app.quit(); });
-process.on('SIGTERM', () => { stopBackend(); app.quit(); });
+process.on('SIGINT', () => { isQuitting = true; stopBackend(); app.quit(); });
+process.on('SIGTERM', () => { isQuitting = true; stopBackend(); app.quit(); });

@@ -28,7 +28,9 @@
   },
   "dependencies": {
     "@electron/packager": "^20.3.1",
+    "@resvg/resvg-js": "^2.6.2",
     "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
     "png2icons": "^2.0.1"
   }
 }

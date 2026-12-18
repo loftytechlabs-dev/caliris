@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { prepare, build, setup, findPackagedExecutable } = require('../src/mantis.cjs');
+const { prepare, build, setup, initCi, findPackagedExecutable } = require('../src/mantis.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -106,16 +106,18 @@ test('allows backend: false to skip Express auto-detection', async (t) => {
   assert.equal(existsSync(path.join(result.generated, 'backend')), false);
 });
 
-test('runs buildCommand before checking backend.entry and copies assets and node_modules', async (t) => {
+test('runs buildCommand before checking backend.entry, bundles JS with esbuild, and keeps native addons', async (t) => {
   const project = await fixture({
     'public/hello.txt': 'asset-ok',
-    'node_modules/sample-pkg/index.js': 'module.exports = "ok";',
+    'node_modules/pure-js/index.js': 'module.exports = "bundled";',
+    'node_modules/native-addon/build/Release/addon.node': 'binary',
+    'node_modules/native-addon/package.json': '{"name":"native-addon"}',
     'mantis.config.json': JSON.stringify({
       name: 'Built Backend',
       buildCommand: [
         process.execPath,
         '-e',
-        'const fs=require("node:fs");fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/server.js","console.log(1);");',
+        'const fs=require("node:fs");fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/server.js","const p=require(\\"pure-js\\");console.log(p);");',
       ],
       backend: { entry: 'dist/server.js', assets: ['public'] },
     }),
@@ -124,11 +126,64 @@ test('runs buildCommand before checking backend.entry and copies assets and node
 
   const result = await prepare(project);
   assert.equal(result.backend.entry, 'dist/server.js');
-  assert.equal(existsSync(path.join(result.generated, 'backend', 'dist', 'server.js')), true);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'mantis-server.cjs')), true);
   assert.equal(existsSync(path.join(result.generated, 'backend', 'public', 'hello.txt')), true);
-  assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'sample-pkg', 'index.js')), true);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'pure-js')), false);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'native-addon', 'build', 'Release', 'addon.node')), true);
   const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
-  assert.deepEqual(runtime.backend, { entry: 'dist/server.js' });
+  assert.deepEqual(runtime.backend, { entry: 'mantis-server.cjs' });
+});
+
+test('supports SVG icons, tray, singleInstance, protocol, and updater config', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Pro</h1>',
+    'logo.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#3ddc97"/></svg>',
+    'mantis.config.json': JSON.stringify({
+      icon: 'logo.svg',
+      tray: { icon: 'logo.svg', tooltip: 'My Tray', hideOnClose: true },
+      singleInstance: true,
+      protocol: 'myapp',
+      updater: { github: 'loftytechlabs-dev/mantis', autoCheck: false },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const result = await prepare(project);
+  assert.equal(existsSync(path.join(result.generated, 'icon.png')), true);
+  assert.equal(existsSync(path.join(result.generated, 'icon.icns')), true);
+  assert.equal(existsSync(path.join(result.generated, 'icon.ico')), true);
+  assert.equal(existsSync(path.join(result.generated, 'tray-icon.png')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.singleInstance, true);
+  assert.equal(runtime.protocol, 'myapp');
+  assert.deepEqual(runtime.tray, { enabled: true, tooltip: 'My Tray', hideOnClose: true, icon: 'logo.svg' });
+  assert.deepEqual(runtime.updater, { github: 'loftytechlabs-dev/mantis', url: null, autoCheck: false });
+});
+
+test('auto-detects Next.js and Astro dev commands and initCi generates workflow', async (t) => {
+  const nextProject = await fixture({
+    'package.json': JSON.stringify({ name: 'next-app', scripts: { dev: 'next dev' }, dependencies: { next: '15.0.0' } }),
+    'node_modules/.keep': '',
+  });
+  const astroProject = await fixture({
+    'package.json': JSON.stringify({ name: 'astro-app', scripts: { dev: 'astro dev' }, dependencies: { astro: '5.0.0' } }),
+    'node_modules/.keep': '',
+  });
+  t.after(() => Promise.all([
+    fs.rm(nextProject, { recursive: true, force: true }),
+    fs.rm(astroProject, { recursive: true, force: true }),
+  ]));
+
+  const nextRes = await prepare(nextProject, { mode: 'dev' });
+  assert.equal(nextRes.devUrl, 'http://localhost:3000');
+
+  const astroRes = await prepare(astroProject, { mode: 'dev' });
+  assert.equal(astroRes.devUrl, 'http://localhost:4321');
+
+  const workflow = await initCi(nextProject);
+  assert.equal(existsSync(workflow), true);
+  const yaml = await fs.readFile(workflow, 'utf8');
+  assert.match(yaml, /mantis build --installer/);
 });
 
 test('configures window options and allowedOrigins in mantis.runtime.json', async (t) => {
@@ -184,7 +239,8 @@ test('rejects invalid window and allowedOrigins config', async (t) => {
 test('CLI prints help, reports unknown flags, and setup verifies runtime', async () => {
   const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
-  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\|setup\]/);
+  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\|setup\|init-ci\]/);
+  assert.match(stdout, /--installer/);
   assert.match(stdout, /--devtools/);
   assert.match(stdout, /--rebuild/);
   await assert.rejects(execFileAsync(process.execPath, [cli, '--bogus']), /Unknown option/);
