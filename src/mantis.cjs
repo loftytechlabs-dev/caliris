@@ -469,10 +469,65 @@ async function persistNativeCache(generated) {
   }
 }
 
+async function hasCommand(command) {
+  return new Promise((resolve) => {
+    const target = resolveSpawn(command, ['--version']);
+    const child = spawn(target.bin, target.args, { stdio: 'ignore', shell: false });
+    child.once('error', () => resolve(false));
+    child.once('close', (code) => resolve(code === 0));
+  });
+}
+
+async function setup(options = {}) {
+  if (options.bestEffort && process.env.MANTIS_SKIP_POSTINSTALL === '1') return;
+  hostTriple();
+  const root = cacheDir();
+  const target = cargoTargetDir();
+  const triple = hostTriple();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const versoCached = path.join(root, 'versoview', `versoview-${triple}${ext}`);
+  const releaseTarget = path.join(target, 'release');
+  const lockCached = path.join(root, 'Cargo.lock');
+
+  if (!options.force && await exists(versoCached) && await exists(releaseTarget) && await exists(lockCached)) {
+    console.log(`Mantis: Verso and native cache already ready in ${root}`);
+    return;
+  }
+
+  if (!(await hasCommand('cargo'))) {
+    const msg = 'Mantis: Rust/Cargo not found. Install Rust from https://rustup.rs and run "mantis setup".';
+    if (options.bestEffort) {
+      console.warn(msg);
+      return;
+    }
+    throw new Error(msg);
+  }
+
+  const warmup = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-setup-'));
+  try {
+    await fs.writeFile(path.join(warmup, 'index.html'), '<!doctype html><html><title>Mantis</title><h1>Ready</h1></html>');
+    const prepared = await prepare(warmup);
+    const targetDir = await prepareNativeCache(prepared.generated, 'release');
+    const cli = require.resolve('@tauri-apps/cli/tauri.js');
+    console.log('Mantis: downloading Verso and building shared native cache (one-time setup)');
+    await run(process.execPath, [cli, 'build', '--no-bundle'], prepared.generated, { CARGO_TARGET_DIR: targetDir });
+    await persistNativeCache(prepared.generated);
+    console.log(`Mantis: Verso and native cache ready in ${root}`);
+  } catch (error) {
+    if (options.bestEffort) {
+      console.warn(`Mantis: skipped automatic native setup (${error.message}). Run "mantis setup" later.`);
+      return;
+    }
+    throw error;
+  } finally {
+    await fs.rm(warmup, { recursive: true, force: true });
+  }
+}
+
 async function dev(projectInput, options = {}) {
   const devtoolsPort = validateDevtoolsPort(options.devtoolsPort ?? 9222);
   const prepared = await prepare(projectInput, { mode: 'dev', url: options.url, devtoolsPort });
-  const targetDir = await prepareNativeCache(prepared.generated, 'debug');
+  const targetDir = await prepareNativeCache(prepared.generated, 'release');
   const cli = require.resolve('@tauri-apps/cli/tauri.js');
   let devServer = null;
   if (prepared.devCommand) {
@@ -486,7 +541,7 @@ async function dev(projectInput, options = {}) {
       await waitForUrl(prepared.devUrl);
     }
     console.log(`Mantis: starting desktop dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''} with devtools port ${devtoolsPort}`);
-    await run(process.execPath, [cli, 'dev'], prepared.generated, {
+    await run(process.execPath, [cli, 'dev', '--release', '--no-watch'], prepared.generated, {
       MANTIS_DEVTOOLS_PORT: String(devtoolsPort),
       CARGO_TARGET_DIR: targetDir,
     });
@@ -560,4 +615,4 @@ async function preview(projectInput, options = {}) {
   await run(executable, [], path.dirname(executable));
 }
 
-module.exports = { prepare, build, dev, preview, findPackagedExecutable };
+module.exports = { prepare, build, dev, preview, setup, findPackagedExecutable };

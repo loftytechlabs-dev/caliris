@@ -9,7 +9,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
-const { prepare, build, findPackagedExecutable } = require('../src/mantis.cjs');
+const { prepare, build, setup, findPackagedExecutable } = require('../src/mantis.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -229,11 +229,34 @@ test('rejects invalid window, allowedOrigins, and devtoolsPort config', async (t
 test('CLI prints help and reports unknown flags', async () => {
   const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
-  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\]/);
+  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\|setup\]/);
   assert.match(stdout, /--bundles/);
   assert.match(stdout, /--rebuild/);
   assert.match(stdout, /--devtools-port/);
   await assert.rejects(execFileAsync(process.execPath, [cli, '--bogus']), /Unknown option/);
+});
+
+test('setup skips cleanly when cache is already populated or MANTIS_SKIP_POSTINSTALL=1', async (t) => {
+  const prevCache = process.env.MANTIS_CACHE_DIR;
+  const prevSkip = process.env.MANTIS_SKIP_POSTINSTALL;
+  const cache = await fixture({
+    'Cargo.lock': '# cached\n',
+    'target/release/.keep': '',
+    [`versoview/versoview-${process.platform === 'darwin' ? (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin') : process.platform === 'win32' ? 'x86_64-pc-windows-msvc.exe' : 'x86_64-unknown-linux-gnu'}`]: 'bin',
+  });
+  t.after(async () => {
+    if (prevCache === undefined) delete process.env.MANTIS_CACHE_DIR;
+    else process.env.MANTIS_CACHE_DIR = prevCache;
+    if (prevSkip === undefined) delete process.env.MANTIS_SKIP_POSTINSTALL;
+    else process.env.MANTIS_SKIP_POSTINSTALL = prevSkip;
+    await fs.rm(cache, { recursive: true, force: true });
+  });
+
+  process.env.MANTIS_CACHE_DIR = cache;
+  await setup();
+
+  process.env.MANTIS_SKIP_POSTINSTALL = '1';
+  await setup({ bestEffort: true, force: true });
 });
 
 test('findPackagedExecutable locates macOS .app binary or release binary', async (t) => {
