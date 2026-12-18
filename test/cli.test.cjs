@@ -6,24 +6,11 @@ const fs = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const net = require('node:net');
-const { execFile, spawn } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { prepare, build, setup, findPackagedExecutable } = require('../src/mantis.cjs');
 
 const execFileAsync = promisify(execFile);
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 async function fixture(files) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-test-'));
@@ -48,8 +35,10 @@ test('a plain web folder needs no package.json or Mantis config', async (t) => {
   assert.equal(existsSync(path.join(result.generated, 'frontend', 'index.html')), true);
   assert.equal(existsSync(path.join(result.generated, 'frontend', 'style.css')), true);
   assert.equal(existsSync(path.join(result.generated, 'frontend', '.env')), false);
-  const capability = JSON.parse(await fs.readFile(path.join(result.generated, 'src-tauri', 'capabilities', 'main.json')));
-  assert.deepEqual(capability.permissions, []);
+  assert.equal(existsSync(path.join(result.generated, 'main.js')), true);
+  assert.equal(existsSync(path.join(result.generated, 'preload.js')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.backend, null);
 });
 
 test('rejects a frontend symlink outside the project', { skip: process.platform === 'win32' }, async (t) => {
@@ -114,18 +103,19 @@ test('allows backend: false to skip Express auto-detection', async (t) => {
   const result = await prepare(project);
   assert.equal(result.backend, null);
   assert.equal(existsSync(path.join(result.generated, 'frontend', 'index.html')), true);
-  assert.equal(existsSync(path.join(result.generated, 'backend-entry.mjs')), false);
+  assert.equal(existsSync(path.join(result.generated, 'backend')), false);
 });
 
-test('runs buildCommand before checking backend.entry and compiled backend exits on stdin EOF', async (t) => {
+test('runs buildCommand before checking backend.entry and copies assets and node_modules', async (t) => {
   const project = await fixture({
     'public/hello.txt': 'asset-ok',
+    'node_modules/sample-pkg/index.js': 'module.exports = "ok";',
     'mantis.config.json': JSON.stringify({
       name: 'Built Backend',
       buildCommand: [
         process.execPath,
         '-e',
-        'const fs=require("node:fs");fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/server.js","const http=require(\\"node:http\\");const s=http.createServer((q,r)=>r.end(fs.readFileSync(\\"public/hello.txt\\",\\"utf8\\")));s.listen(Number(process.env.PORT),process.env.HOST);");'.replace('fs.readFileSync', 'require(\\"node:fs\\").readFileSync'),
+        'const fs=require("node:fs");fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/server.js","console.log(1);");',
       ],
       backend: { entry: 'dist/server.js', assets: ['public'] },
     }),
@@ -134,62 +124,29 @@ test('runs buildCommand before checking backend.entry and compiled backend exits
 
   const result = await prepare(project);
   assert.equal(result.backend.entry, 'dist/server.js');
-  assert.equal(existsSync(path.join(result.generated, 'src-tauri', 'mantis-assets', 'public', 'hello.txt')), true);
-
-  const binDir = path.join(result.generated, 'src-tauri', 'binaries');
-  const binaries = await fs.readdir(binDir);
-  assert.equal(binaries.length, 1);
-  const binPath = path.join(binDir, binaries[0]);
-
-  const port = await freePort();
-  const child = spawn(binPath, [], {
-    cwd: path.join(result.generated, 'src-tauri', 'mantis-assets'),
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), MANTIS_WATCH_STDIN: '1' },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  t.after(() => { if (!child.killed) child.kill('SIGKILL'); });
-
-  let body = '';
-  for (let i = 0; i < 40; i++) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/`);
-      if (response.ok) { body = await response.text(); break; }
-    } catch {}
-    await new Promise(r => setTimeout(r, 100));
-  }
-  assert.equal(body, 'asset-ok');
-
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
-  child.stdin.end();
-  const status = await Promise.race([
-    exited,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('backend did not exit on stdin EOF')), 3000)),
-  ]);
-  assert.equal(status.code, 0);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'dist', 'server.js')), true);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'public', 'hello.txt')), true);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'sample-pkg', 'index.js')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.deepEqual(runtime.backend, { entry: 'dist/server.js' });
 });
 
-test('configures window options, allowedOrigins, devtoolsPort, and bridge.rs', async (t) => {
+test('configures window options and allowedOrigins in mantis.runtime.json', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Bridge</h1>',
     'mantis.config.json': JSON.stringify({
       window: { title: 'Custom Window', width: 1280, height: 800, resizable: false, decorations: true },
       allowedOrigins: ['https://api.example.com/v1'],
-      devtoolsPort: 9222,
     }),
   });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const result = await prepare(project);
-  const tauriConf = JSON.parse(await fs.readFile(path.join(result.generated, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-  assert.equal(tauriConf.app.withGlobalTauri, true);
-  assert.equal(tauriConf.app.windows[0].title, 'Custom Window');
-  assert.equal(tauriConf.app.windows[0].width, 1280);
-  assert.equal(tauriConf.app.windows[0].resizable, false);
-
-  const mainRs = await fs.readFile(path.join(result.generated, 'src-tauri', 'src', 'main.rs'), 'utf8');
-  assert.match(mainRs, /"https:\/\/api\.example\.com"/);
-  assert.match(mainRs, /Some\(9222\)/);
-  assert.equal(existsSync(path.join(result.generated, 'src-tauri', 'src', 'bridge.rs')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.window.title, 'Custom Window');
+  assert.equal(runtime.window.width, 1280);
+  assert.equal(runtime.window.resizable, false);
+  assert.deepEqual(runtime.allowedOrigins, ['https://api.example.com']);
 });
 
 test('prepares dev mode for Vite projects without running production build', async (t) => {
@@ -205,14 +162,15 @@ test('prepares dev mode for Vite projects without running production build', asy
   });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
-  const result = await prepare(project, { mode: 'dev', devtoolsPort: 9222 });
+  const result = await prepare(project, { mode: 'dev' });
   assert.equal(result.devUrl, 'http://localhost:5173');
   assert.deepEqual(result.devCommand, ['npm', 'run', 'dev']);
-  const tauriConf = JSON.parse(await fs.readFile(path.join(result.generated, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-  assert.equal(tauriConf.build.devUrl, 'http://localhost:5173');
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.devUrl, 'http://localhost:5173');
+  assert.equal(runtime.devMode, true);
 });
 
-test('rejects invalid window, allowedOrigins, and devtoolsPort config', async (t) => {
+test('rejects invalid window and allowedOrigins config', async (t) => {
   const project = await fixture({ 'index.html': '<h1>Hi</h1>' });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
@@ -221,47 +179,21 @@ test('rejects invalid window, allowedOrigins, and devtoolsPort config', async (t
 
   await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ allowedOrigins: ['ftp://bad.example'] }));
   await assert.rejects(prepare(project), /http or https/);
-
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ devtoolsPort: 70000 }));
-  await assert.rejects(prepare(project), /devtoolsPort/);
 });
 
-test('CLI prints help and reports unknown flags', async () => {
+test('CLI prints help, reports unknown flags, and setup verifies runtime', async () => {
   const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
   assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\|setup\]/);
-  assert.match(stdout, /--bundles/);
+  assert.match(stdout, /--devtools/);
   assert.match(stdout, /--rebuild/);
-  assert.match(stdout, /--devtools-port/);
   await assert.rejects(execFileAsync(process.execPath, [cli, '--bogus']), /Unknown option/);
-});
-
-test('setup skips cleanly when cache is already populated or MANTIS_SKIP_POSTINSTALL=1', async (t) => {
-  const prevCache = process.env.MANTIS_CACHE_DIR;
-  const prevSkip = process.env.MANTIS_SKIP_POSTINSTALL;
-  const cache = await fixture({
-    'Cargo.lock': '# cached\n',
-    'target/release/.keep': '',
-    [`versoview/versoview-${process.platform === 'darwin' ? (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin') : process.platform === 'win32' ? 'x86_64-pc-windows-msvc.exe' : 'x86_64-unknown-linux-gnu'}`]: 'bin',
-  });
-  t.after(async () => {
-    if (prevCache === undefined) delete process.env.MANTIS_CACHE_DIR;
-    else process.env.MANTIS_CACHE_DIR = prevCache;
-    if (prevSkip === undefined) delete process.env.MANTIS_SKIP_POSTINSTALL;
-    else process.env.MANTIS_SKIP_POSTINSTALL = prevSkip;
-    await fs.rm(cache, { recursive: true, force: true });
-  });
-
-  process.env.MANTIS_CACHE_DIR = cache;
   await setup();
-
-  process.env.MANTIS_SKIP_POSTINSTALL = '1';
-  await setup({ bestEffort: true, force: true });
 });
 
-test('findPackagedExecutable locates macOS .app binary or release binary', async (t) => {
+test('findPackagedExecutable locates macOS .app binary and returns null when missing', async (t) => {
   const project = await fixture({
-    'mantis-dist/macos/Demo.app/Contents/MacOS/mantis_generated': '#!/bin/sh\n',
+    'mantis-dist/macos/Demo.app/Contents/MacOS/Demo': '#!/bin/sh\n',
   });
   const emptyProject = await fixture({ 'index.html': '<h1>No build</h1>' });
   t.after(() => Promise.all([
@@ -270,10 +202,7 @@ test('findPackagedExecutable locates macOS .app binary or release binary', async
   ]));
   const found = await findPackagedExecutable(project, path.join(project, 'mantis-dist'));
   if (process.platform === 'darwin') {
-    assert.equal(found, path.join(project, 'mantis-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'mantis_generated'));
-  } else {
-    assert.equal(found, null);
+    assert.equal(found, path.join(project, 'mantis-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo'));
   }
   assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'mantis-dist')), null);
 });
-

@@ -4,12 +4,13 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { packager } = require('@electron/packager');
+const png2icons = require('png2icons');
 
-const VERSO_REV = 'dc1c1bfeadf65f3f4e38a4a3c6c960a70b749337';
 const SOURCE_EXTENSIONS = new Set([
   '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.json', '.svg', '.png',
   '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.avif', '.woff', '.woff2',
-  '.ttf', '.otf', '.wasm', '.webmanifest', '.txt', '.xml', '.mp3', '.mp4',
+  '.ttf', '.otf', '.wasm', '.webmanifest', '.txt', '.xml', '.mp3', '.mp4', '.pdf',
 ]);
 
 async function exists(file) {
@@ -82,16 +83,16 @@ function slug(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'app';
 }
 
-function hostTriple() {
-  const host = `${process.platform}-${process.arch}`;
-  const triples = {
-    'darwin-x64': 'x86_64-apple-darwin',
-    'darwin-arm64': 'aarch64-apple-darwin',
-    'win32-x64': 'x86_64-pc-windows-msvc',
-    'linux-x64': 'x86_64-unknown-linux-gnu',
-  };
-  if (!triples[host]) throw new Error(`Unsupported desktop target: ${host}`);
-  return triples[host];
+function platformFolder() {
+  if (process.platform === 'darwin') return 'macos';
+  if (process.platform === 'win32') return 'win32';
+  return 'linux';
+}
+
+function getElectronBinary() {
+  const bin = require('electron');
+  if (typeof bin !== 'string' || !bin) throw new Error('Prebuilt Chromium runtime (electron) is not installed');
+  return bin;
 }
 
 async function projectPackageManager(project, pkg) {
@@ -106,10 +107,6 @@ async function projectPackageManager(project, pkg) {
   return 'npm';
 }
 
-function managerCommand(manager) {
-  return manager === 'bun' ? require.resolve('bun/bin/bun.exe') : manager;
-}
-
 async function ensureProjectDependencies(project, pkg, manager) {
   if (!(pkg.dependencies || pkg.devDependencies) || await exists(path.join(project, 'node_modules'))) return;
   const hasLock = manager === 'npm' && await exists(path.join(project, 'package-lock.json'));
@@ -117,11 +114,9 @@ async function ensureProjectDependencies(project, pkg, manager) {
     ? [hasLock ? 'ci' : 'install']
     : manager === 'pnpm'
       ? ['install', ...(await exists(path.join(project, 'pnpm-lock.yaml')) ? ['--frozen-lockfile'] : [])]
-      : manager === 'yarn'
-        ? ['install']
-        : ['install'];
+      : ['install'];
   console.log(`Mantis: installing project dependencies with ${manager}`);
-  await run(managerCommand(manager), args, project);
+  await run(manager, args, project);
 }
 
 function validateBackendConfig(config) {
@@ -155,29 +150,6 @@ async function detectBackend(project, config, pkg) {
   await assertInsideProject(project, path.join(project, entry), 'backend.entry');
   const assets = explicit?.assets || ['public', 'views', 'dist', 'build', 'out'];
   return { entry, assets };
-}
-
-async function copyFrontend(source, destination, root) {
-  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
-  const options = {
-    recursive: true,
-    filter: async (file) => {
-      if (file === source) return true;
-      const base = path.basename(file);
-      if (base.startsWith('.') || blocked.has(base)) return false;
-      const stat = await fs.lstat(file);
-      if (stat.isSymbolicLink()) return false;
-      return !root || stat.isDirectory() || SOURCE_EXTENSIONS.has(path.extname(base).toLowerCase());
-    },
-  };
-  if (root) {
-    await fs.mkdir(destination, { recursive: true });
-    for (const entry of await fs.readdir(source)) {
-      await fs.cp(path.join(source, entry), path.join(destination, entry), options);
-    }
-  } else {
-    await fs.cp(source, destination, options);
-  }
 }
 
 function validateWindowConfig(raw, defaultTitle) {
@@ -218,105 +190,132 @@ function validateAllowedOrigins(raw) {
   });
 }
 
-function validateDevtoolsPort(raw) {
-  if (raw === undefined || raw === null) return null;
-  if (!Number.isInteger(raw) || raw < 0 || raw > 65535) {
-    throw new Error('devtoolsPort must be an integer between 0 and 65535');
+async function copyDirectoryFiltered(source, destination, rootFilter) {
+  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+  const options = {
+    recursive: true,
+    filter: async (file) => {
+      if (file === source) return true;
+      const base = path.basename(file);
+      if (base.startsWith('.') || blocked.has(base)) return false;
+      const stat = await fs.lstat(file);
+      if (stat.isSymbolicLink()) return false;
+      return !rootFilter || stat.isDirectory() || SOURCE_EXTENSIONS.has(path.extname(base).toLowerCase());
+    },
+  };
+  if (rootFilter) {
+    await fs.mkdir(destination, { recursive: true });
+    for (const entry of await fs.readdir(source)) {
+      await fs.cp(path.join(source, entry), path.join(destination, entry), options);
+    }
+  } else {
+    await fs.cp(source, destination, options);
   }
-  return raw;
 }
 
-function resolveBundles(optionBundles, configBundles) {
-  const defaultBundle = process.platform === 'darwin' ? 'app' : process.platform === 'win32' ? 'nsis' : 'deb';
-  const raw = optionBundles ?? configBundles ?? defaultBundle;
-  const list = Array.isArray(raw) ? raw : String(raw).split(',').map(s => s.trim()).filter(Boolean);
-  if (!list.length || !list.every(b => /^[a-z0-9-]+$/i.test(b))) {
-    throw new Error('bundles must be a comma-separated list or array of valid Tauri bundle targets');
+async function copyBackendFiles(project, destination, backend) {
+  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+  await fs.mkdir(destination, { recursive: true });
+  for (const entry of await fs.readdir(project)) {
+    if (entry.startsWith('.') || blocked.has(entry)) continue;
+    const src = path.join(project, entry);
+    const stat = await fs.lstat(src);
+    if (stat.isSymbolicLink()) continue;
+    await copyDirectoryFiltered(src, path.join(destination, entry), false);
   }
-  return list.join(',');
+  for (const asset of backend.assets) {
+    const source = path.join(project, asset);
+    if (await exists(source)) {
+      await assertInsideProject(project, source, 'backend.assets item');
+      await copyDirectoryFiltered(source, path.join(destination, asset), false);
+    }
+  }
+  const nodeModules = path.join(project, 'node_modules');
+  if (await exists(nodeModules)) {
+    await fs.cp(nodeModules, path.join(destination, 'node_modules'), {
+      recursive: true,
+      dereference: true,
+      filter: (file) => path.basename(file) !== '.bin',
+    });
+  }
+}
+
+async function writeIcons(project, generated, iconPathConfig) {
+  const defaultsDir = path.resolve(__dirname, '..', 'assets', 'default-icons');
+  if (!iconPathConfig) {
+    await Promise.all([
+      fs.copyFile(path.join(defaultsDir, 'icon.png'), path.join(generated, 'icon.png')),
+      fs.copyFile(path.join(defaultsDir, 'icon.icns'), path.join(generated, 'icon.icns')),
+      fs.copyFile(path.join(defaultsDir, 'icon.ico'), path.join(generated, 'icon.ico')),
+    ]);
+    return;
+  }
+  const iconFile = path.resolve(project, validateRelativePath(iconPathConfig, 'icon'));
+  await assertInsideProject(project, iconFile, 'icon');
+  if (path.extname(iconFile).toLowerCase() !== '.png') {
+    throw new Error('icon must be a square .png file');
+  }
+  const pngBuffer = await fs.readFile(iconFile);
+  await fs.writeFile(path.join(generated, 'icon.png'), pngBuffer);
+  const icns = png2icons.createICNS(pngBuffer, png2icons.BILINEAR, 0);
+  const ico = png2icons.createICO(pngBuffer, png2icons.BILINEAR, 0, false);
+  if (icns) await fs.writeFile(path.join(generated, 'icon.icns'), icns);
+  else await fs.copyFile(path.join(defaultsDir, 'icon.icns'), path.join(generated, 'icon.icns'));
+  if (ico) await fs.writeFile(path.join(generated, 'icon.ico'), ico);
+  else await fs.copyFile(path.join(defaultsDir, 'icon.ico'), path.join(generated, 'icon.ico'));
 }
 
 async function writeGenerated(project, name, version, identifier, frontend, backend, options = {}) {
   const generated = path.join(project, '.mantis', 'generated');
-  await fs.rm(path.join(generated, 'frontend'), { recursive: true, force: true });
-  await fs.rm(path.join(generated, 'backend-entry.mjs'), { force: true });
-  await fs.rm(path.join(generated, 'src-tauri', 'icons'), { recursive: true, force: true });
-  await fs.rm(path.join(generated, 'src-tauri', 'mantis-assets'), { recursive: true, force: true });
-  await fs.rm(path.join(generated, 'src-tauri', 'binaries'), { recursive: true, force: true });
-  await fs.mkdir(path.join(generated, 'src-tauri', 'src'), { recursive: true });
-  await fs.mkdir(path.join(generated, 'src-tauri', 'capabilities'), { recursive: true });
+  await fs.rm(generated, { recursive: true, force: true });
+  await fs.mkdir(generated, { recursive: true });
+
   if (frontend) {
-    await copyFrontend(frontend.directory, path.join(generated, 'frontend'), frontend.root);
+    await copyDirectoryFiltered(frontend.directory, path.join(generated, 'frontend'), frontend.root);
   } else {
     await fs.mkdir(path.join(generated, 'frontend'), { recursive: true });
-    await fs.writeFile(path.join(generated, 'frontend', 'index.html'), '<!doctype html><html><head><meta charset="utf-8"><title>Starting app</title></head><body style="font:16px system-ui;padding:2rem">Starting your app…</body></html>');
+    await fs.writeFile(
+      path.join(generated, 'frontend', 'index.html'),
+      '<!doctype html><html><head><meta charset="utf-8"><title>Starting app</title></head><body style="font:16px system-ui;padding:2rem">Starting your app…</body></html>'
+    );
   }
 
   if (backend) {
-    const assetDir = path.join(generated, 'src-tauri', 'mantis-assets');
-    await fs.mkdir(assetDir, { recursive: true });
-    await fs.writeFile(path.join(assetDir, 'README.txt'), 'Resources bundled by Mantis.');
-    for (const asset of backend.assets) {
-      const source = path.join(project, asset);
-      if (await exists(source)) {
-        await assertInsideProject(project, source, 'backend.assets item');
-        await copyFrontend(source, path.join(assetDir, asset), false);
-      }
-    }
-    await fs.mkdir(path.join(generated, 'src-tauri', 'binaries'), { recursive: true });
-    const triple = hostTriple();
-    const binary = path.join(generated, 'src-tauri', 'binaries', `mantis-backend-${triple}${process.platform === 'win32' ? '.exe' : ''}`);
-    const relativeEntry = path.relative(generated, path.join(project, backend.entry)).split(path.sep).join('/');
-    const importSpecifier = relativeEntry.startsWith('.') ? relativeEntry : `./${relativeEntry}`;
-    const backendWrapper = path.join(generated, 'backend-entry.mjs');
-    await fs.writeFile(
-      backendWrapper,
-      `if (process.env.MANTIS_WATCH_STDIN === '1') {\n  process.stdin.resume();\n  const shutdown = () => process.exit(0);\n  process.stdin.once('end', shutdown);\n  process.stdin.once('close', shutdown);\n}\nawait import(${JSON.stringify(importSpecifier)});\n`
-    );
-    console.log(`Mantis: bundling Node server from ${backend.entry}`);
-    await run(require.resolve('bun/bin/bun.exe'), ['build', '--compile', backendWrapper, '--outfile', binary], project);
+    console.log(`Mantis: preparing Node server from ${backend.entry}`);
+    await copyBackendFiles(project, path.join(generated, 'backend'), backend);
   }
 
-  const buildConfig = { frontendDist: '../frontend' };
-  if (options.devUrl) buildConfig.devUrl = options.devUrl;
-
-  const cargo = `[package]\nname = "mantis_generated"\nversion = ${JSON.stringify(version)}\nedition = "2024"\n\n[build-dependencies]\ntauri-build = "=2.3.1"\ntauri-runtime-verso-build = { git = "https://github.com/versotile-org/tauri-runtime-verso", rev = "${VERSO_REV}" }\n\n[dependencies]\ntauri = { version = "=2.7.0", default-features = false, features = ["common-controls-v6"] }\ntauri-runtime-verso = { git = "https://github.com/versotile-org/tauri-runtime-verso", rev = "${VERSO_REV}" }\n`;
-  const config = {
-    $schema: 'https://schema.tauri.app/config/2',
-    productName: name,
+  const runtimeConfig = {
+    name,
     version,
     identifier,
-    build: buildConfig,
-    app: { withGlobalTauri: true, windows: [options.window || { title: name, width: 1000, height: 700, minWidth: 500, minHeight: 360 }] },
-    bundle: {
-      active: true,
-      icon: ['icons/icon.icns', 'icons/icon.ico', 'icons/icon.png'],
-      externalBin: backend ? ['versoview/versoview', 'binaries/mantis-backend'] : ['versoview/versoview'],
-    },
+    window: options.window || { title: name, width: 1000, height: 700, minWidth: 500, minHeight: 360 },
+    allowedOrigins: options.allowedOrigins || [],
+    devUrl: options.devUrl || null,
+    devMode: Boolean(options.devMode),
+    backend: backend ? { entry: backend.entry } : null,
   };
-  if (backend) config.bundle.resources = ['mantis-assets/'];
-  const allowedOrigins = options.allowedOrigins || [];
-  const originsLiteral = allowedOrigins.map(x => JSON.stringify(x)).join(', ');
-  const devtoolsLiteral = options.devtoolsPort === null || options.devtoolsPort === undefined ? 'None' : `Some(${options.devtoolsPort})`;
-  const templateName = backend ? 'server-main.rs' : 'app-main.rs';
-  const mainTemplate = await fs.readFile(path.join(__dirname, '..', 'templates', templateName), 'utf8');
-  const main = mainTemplate
-    .replace('/*MANTIS_ALLOWED_ORIGINS*/', originsLiteral)
-    .replace('/*MANTIS_DEVTOOLS_PORT*/', devtoolsLiteral);
-  const bridge = await fs.readFile(path.join(__dirname, '..', 'templates', 'bridge.rs'), 'utf8');
+
+  const pkgJson = {
+    name: slug(name),
+    version,
+    main: 'main.js',
+    private: true,
+  };
+
+  const templateDir = path.join(__dirname, '..', 'templates', 'electron');
   await Promise.all([
-    fs.writeFile(path.join(generated, 'src-tauri', 'Cargo.toml'), cargo),
-    fs.writeFile(path.join(generated, 'src-tauri', 'build.rs'), 'fn main() {\n    tauri_runtime_verso_build::get_verso_as_external_bin().expect("download Verso");\n    tauri_build::build();\n}\n'),
-    fs.writeFile(path.join(generated, 'src-tauri', 'src', 'bridge.rs'), bridge),
-    fs.writeFile(path.join(generated, 'src-tauri', 'src', 'main.rs'), main),
-    fs.writeFile(path.join(generated, 'src-tauri', 'tauri.conf.json'), JSON.stringify(config, null, 2) + '\n'),
-    fs.writeFile(path.join(generated, 'src-tauri', 'capabilities', 'main.json'), JSON.stringify({ identifier: 'main', windows: ['main'], permissions: [] }, null, 2) + '\n'),
+    fs.copyFile(path.join(templateDir, 'main.js'), path.join(generated, 'main.js')),
+    fs.copyFile(path.join(templateDir, 'preload.js'), path.join(generated, 'preload.js')),
+    fs.writeFile(path.join(generated, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n'),
+    fs.writeFile(path.join(generated, 'mantis.runtime.json'), JSON.stringify(runtimeConfig, null, 2) + '\n'),
+    writeIcons(project, generated, options.icon),
   ]);
+
   return generated;
 }
 
 async function prepare(projectInput, prepareOptions = {}) {
-  hostTriple();
   const project = path.resolve(projectInput);
   const stat = await fs.stat(project).catch(() => null);
   if (!stat?.isDirectory()) throw new Error(`Project directory does not exist: ${project}`);
@@ -330,7 +329,6 @@ async function prepare(projectInput, prepareOptions = {}) {
   if (!/^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/.test(identifier)) throw new Error('Invalid app identifier');
   const windowConfig = validateWindowConfig(config.window, name);
   const allowedOrigins = validateAllowedOrigins(config.allowedOrigins);
-  const devtoolsPort = validateDevtoolsPort(prepareOptions.devtoolsPort ?? config.devtoolsPort);
   validateBackendConfig(config);
   const manager = await projectPackageManager(project, pkg);
   await ensureProjectDependencies(project, pkg, manager);
@@ -351,7 +349,7 @@ async function prepare(projectInput, prepareOptions = {}) {
       devCommand = config.devCommand;
       if (!devUrl) devUrl = 'http://localhost:5173';
     } else if (!devUrl && pkg.scripts?.dev && (pkg.devDependencies?.vite || pkg.dependencies?.vite)) {
-      devCommand = [managerCommand(manager), 'run', 'dev'];
+      devCommand = [manager, 'run', 'dev'];
       devUrl = 'http://localhost:5173';
     }
   }
@@ -366,7 +364,7 @@ async function prepare(projectInput, prepareOptions = {}) {
       await run(config.buildCommand[0], config.buildCommand.slice(1), project);
     } else if (pkg.scripts?.build) {
       console.log(`Mantis: building project with ${manager} run build`);
-      await run(managerCommand(manager), ['run', 'build'], project);
+      await run(manager, ['run', 'build'], project);
     }
   }
 
@@ -375,23 +373,16 @@ async function prepare(projectInput, prepareOptions = {}) {
     : await detectBackend(project, config, pkg);
   const frontend = backend || skipProdBuild ? null : await findFrontend(project, config);
   if (frontend) console.log(`Mantis: using web files from ${frontend.directory}`);
+
   const generated = await writeGenerated(project, name, version, identifier, frontend, backend, {
     window: windowConfig,
     allowedOrigins,
-    devtoolsPort,
+    icon: config.icon,
     devUrl: prepareOptions.mode === 'dev' ? devUrl : undefined,
+    devMode: prepareOptions.mode === 'dev',
   });
-  const cli = require.resolve('@tauri-apps/cli/tauri.js');
-  const iconDir = path.join(generated, 'src-tauri', 'icons');
-  if (config.icon) {
-    const icon = path.resolve(project, validateRelativePath(config.icon, 'icon'));
-    await assertInsideProject(project, icon, 'icon');
-    await run(process.execPath, [cli, 'icon', icon, '--output', iconDir], generated);
-  } else {
-    await fs.cp(path.resolve(__dirname, '..', 'assets', 'default-icons'), iconDir, { recursive: true });
-  }
-  console.log(`Mantis: generated desktop project at ${generated}`);
-  return { generated, project, name, version, identifier, backend, frontend, config, window: windowConfig, allowedOrigins, devtoolsPort, devUrl, devCommand };
+  console.log(`Mantis: prepared desktop app at ${generated}`);
+  return { generated, project, name, version, identifier, backend, frontend, config, window: windowConfig, allowedOrigins, devUrl, devCommand };
 }
 
 async function waitForUrl(url, timeoutMs = 30000) {
@@ -406,129 +397,17 @@ async function waitForUrl(url, timeoutMs = 30000) {
   throw new Error(`Timed out waiting for dev server at ${url}`);
 }
 
-function cacheDir() {
-  return path.resolve(process.env.MANTIS_CACHE_DIR || path.join(os.homedir(), '.mantis', 'cache'));
-}
-
-function cargoTargetDir() {
-  return path.resolve(process.env.CARGO_TARGET_DIR || path.join(cacheDir(), 'target'));
-}
-
-async function prepareNativeCache(generated, profile) {
-  const root = cacheDir();
-  const target = cargoTargetDir();
-  await fs.mkdir(root, { recursive: true });
-  await fs.mkdir(target, { recursive: true });
-
-  const lockDest = path.join(generated, 'src-tauri', 'Cargo.lock');
-  const lockCache = path.join(root, 'Cargo.lock');
-  if (!(await exists(lockDest)) && await exists(lockCache)) {
-    await fs.copyFile(lockCache, lockDest);
+async function setup() {
+  const electronBin = getElectronBinary();
+  if (!(await exists(electronBin))) {
+    throw new Error(`Prebuilt Chromium runtime missing at ${electronBin}. Reinstall mantis-desktop without --ignore-scripts.`);
   }
-
-  const triple = hostTriple();
-  const ext = process.platform === 'win32' ? '.exe' : '';
-  const versoName = `versoview-${triple}${ext}`;
-  const versoDestDir = path.join(generated, 'src-tauri', 'versoview');
-  const versoCacheDir = path.join(root, 'versoview');
-  if (!(await exists(path.join(versoDestDir, versoName))) && await exists(path.join(versoCacheDir, versoName))) {
-    await fs.mkdir(versoDestDir, { recursive: true });
-    await fs.copyFile(path.join(versoCacheDir, versoName), path.join(versoDestDir, versoName));
-    if (await exists(path.join(versoCacheDir, 'versoview-version.txt'))) {
-      await fs.copyFile(path.join(versoCacheDir, 'versoview-version.txt'), path.join(versoDestDir, 'versoview-version.txt'));
-    }
-  }
-
-  if (!(await exists(path.join(target, profile)))) {
-    console.log(`Mantis: warming ${profile} native cache in ${target} (reused across projects)`);
-  }
-  return target;
-}
-
-async function persistNativeCache(generated) {
-  const root = cacheDir();
-  await fs.mkdir(root, { recursive: true });
-
-  const lockSrc = path.join(generated, 'src-tauri', 'Cargo.lock');
-  const lockCache = path.join(root, 'Cargo.lock');
-  if (await exists(lockSrc) && !(await exists(lockCache))) {
-    await fs.copyFile(lockSrc, lockCache);
-  }
-
-  const triple = hostTriple();
-  const ext = process.platform === 'win32' ? '.exe' : '';
-  const versoName = `versoview-${triple}${ext}`;
-  const versoSrcDir = path.join(generated, 'src-tauri', 'versoview');
-  const versoCacheDir = path.join(root, 'versoview');
-  if (await exists(path.join(versoSrcDir, versoName)) && !(await exists(path.join(versoCacheDir, versoName)))) {
-    await fs.mkdir(versoCacheDir, { recursive: true });
-    await fs.copyFile(path.join(versoSrcDir, versoName), path.join(versoCacheDir, versoName));
-    if (await exists(path.join(versoSrcDir, 'versoview-version.txt'))) {
-      await fs.copyFile(path.join(versoSrcDir, 'versoview-version.txt'), path.join(versoCacheDir, 'versoview-version.txt'));
-    }
-  }
-}
-
-async function hasCommand(command) {
-  return new Promise((resolve) => {
-    const target = resolveSpawn(command, ['--version']);
-    const child = spawn(target.bin, target.args, { stdio: 'ignore', shell: false });
-    child.once('error', () => resolve(false));
-    child.once('close', (code) => resolve(code === 0));
-  });
-}
-
-async function setup(options = {}) {
-  if (options.bestEffort && process.env.MANTIS_SKIP_POSTINSTALL === '1') return;
-  hostTriple();
-  const root = cacheDir();
-  const target = cargoTargetDir();
-  const triple = hostTriple();
-  const ext = process.platform === 'win32' ? '.exe' : '';
-  const versoCached = path.join(root, 'versoview', `versoview-${triple}${ext}`);
-  const releaseTarget = path.join(target, 'release');
-  const lockCached = path.join(root, 'Cargo.lock');
-
-  if (!options.force && await exists(versoCached) && await exists(releaseTarget) && await exists(lockCached)) {
-    console.log(`Mantis: Verso and native cache already ready in ${root}`);
-    return;
-  }
-
-  if (!(await hasCommand('cargo'))) {
-    const msg = 'Mantis: Rust/Cargo not found. Install Rust from https://rustup.rs and run "mantis setup".';
-    if (options.bestEffort) {
-      console.warn(msg);
-      return;
-    }
-    throw new Error(msg);
-  }
-
-  const warmup = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-setup-'));
-  try {
-    await fs.writeFile(path.join(warmup, 'index.html'), '<!doctype html><html><title>Mantis</title><h1>Ready</h1></html>');
-    const prepared = await prepare(warmup);
-    const targetDir = await prepareNativeCache(prepared.generated, 'release');
-    const cli = require.resolve('@tauri-apps/cli/tauri.js');
-    console.log('Mantis: downloading Verso and building shared native cache (one-time setup)');
-    await run(process.execPath, [cli, 'build', '--no-bundle'], prepared.generated, { CARGO_TARGET_DIR: targetDir });
-    await persistNativeCache(prepared.generated);
-    console.log(`Mantis: Verso and native cache ready in ${root}`);
-  } catch (error) {
-    if (options.bestEffort) {
-      console.warn(`Mantis: skipped automatic native setup (${error.message}). Run "mantis setup" later.`);
-      return;
-    }
-    throw error;
-  } finally {
-    await fs.rm(warmup, { recursive: true, force: true });
-  }
+  console.log(`Mantis: prebuilt Chromium runtime ready (${electronBin})`);
 }
 
 async function dev(projectInput, options = {}) {
-  const devtoolsPort = validateDevtoolsPort(options.devtoolsPort ?? 9222);
-  const prepared = await prepare(projectInput, { mode: 'dev', url: options.url, devtoolsPort });
-  const targetDir = await prepareNativeCache(prepared.generated, 'release');
-  const cli = require.resolve('@tauri-apps/cli/tauri.js');
+  const electronBin = getElectronBinary();
+  const prepared = await prepare(projectInput, { mode: 'dev', url: options.url });
   let devServer = null;
   if (prepared.devCommand) {
     const [cmd, ...args] = prepared.devCommand;
@@ -540,13 +419,12 @@ async function dev(projectInput, options = {}) {
     if (prepared.devCommand && prepared.devUrl) {
       await waitForUrl(prepared.devUrl);
     }
-    console.log(`Mantis: starting desktop dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''} with devtools port ${devtoolsPort}`);
-    await run(process.execPath, [cli, 'dev', '--release', '--no-watch'], prepared.generated, {
-      MANTIS_DEVTOOLS_PORT: String(devtoolsPort),
-      CARGO_TARGET_DIR: targetDir,
+    console.log(`Mantis: launching Chromium dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''}`);
+    await run(electronBin, [prepared.generated], prepared.project, {
+      MANTIS_DEV_MODE: '1',
+      ...(options.devtools ? { MANTIS_OPEN_DEVTOOLS: '1' } : {}),
     });
   } finally {
-    await persistNativeCache(prepared.generated).catch(() => {});
     if (devServer && !devServer.killed) devServer.kill();
   }
 }
@@ -564,41 +442,69 @@ async function build(projectInput, outOrOptions) {
     throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
   }
   const prepared = await prepare(project);
-  const targetDir = await prepareNativeCache(generated, 'release');
-  const bundleDir = path.join(targetDir, 'release', 'bundle');
-  await fs.rm(bundleDir, { recursive: true, force: true });
-  const cli = require.resolve('@tauri-apps/cli/tauri.js');
-  const bundle = resolveBundles(options.bundles, prepared.config.bundles);
-  console.log(`Mantis: packaging ${process.platform} desktop app (${bundle})`);
-  await run(process.execPath, [cli, 'build', '--bundles', bundle], generated, { CARGO_TARGET_DIR: targetDir });
-  await persistNativeCache(generated);
-  const fallbackBundleDir = path.join(generated, 'src-tauri', 'target', 'release', 'bundle');
-  const source = (await exists(bundleDir)) ? bundleDir : fallbackBundleDir;
-  if (!(await exists(source))) throw new Error(`Build finished without a bundle at ${source}`);
-  if (await exists(out) && !(await exists(path.join(out, '.mantis-output')))) {
-    throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-pack-'));
+  try {
+    console.log(`Mantis: packaging ${process.platform} Chromium desktop app`);
+    const appPaths = await packager({
+      dir: prepared.generated,
+      out: staging,
+      name: prepared.name,
+      appVersion: prepared.version,
+      appBundleId: prepared.identifier,
+      platform: process.platform,
+      arch: process.arch,
+      icon: path.join(prepared.generated, 'icon'),
+      overwrite: true,
+      quiet: true,
+      asar: !prepared.backend,
+    });
+    if (!appPaths.length) throw new Error('Packaging finished without an app bundle');
+
+    const platformDir = platformFolder();
+    await fs.rm(out, { recursive: true, force: true });
+    const targetPlatformOut = path.join(out, platformDir);
+    await fs.mkdir(targetPlatformOut, { recursive: true });
+    for (const builtPath of appPaths) {
+      if (process.platform === 'darwin') {
+        const entries = await fs.readdir(builtPath);
+        const appBundle = entries.find((entry) => entry.endsWith('.app'));
+        if (!appBundle) throw new Error(`Expected .app bundle in ${builtPath}`);
+        await fs.cp(path.join(builtPath, appBundle), path.join(targetPlatformOut, appBundle), { recursive: true, verbatimSymlinks: true });
+      } else {
+        await fs.cp(builtPath, path.join(targetPlatformOut, path.basename(builtPath)), { recursive: true, verbatimSymlinks: true });
+      }
+    }
+    await fs.writeFile(path.join(out, '.mantis-output'), 'Generated by Mantis.\n');
+    console.log(`Mantis: desktop app ready in ${out}`);
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
   }
-  await fs.rm(out, { recursive: true, force: true });
-  await fs.cp(source, out, { recursive: true });
-  await fs.writeFile(path.join(out, '.mantis-output'), 'Generated by Mantis.\n');
-  console.log(`Mantis: desktop app ready in ${out}`);
 }
 
 async function findPackagedExecutable(project, out) {
+  const platformDir = path.join(out, platformFolder());
+  if (!(await exists(platformDir))) return null;
+  const entries = await fs.readdir(platformDir);
   if (process.platform === 'darwin') {
-    const macosDir = path.join(out, 'macos');
-    if (await exists(macosDir)) {
-      const entries = await fs.readdir(macosDir);
-      const appName = entries.find((entry) => entry.endsWith('.app'));
-      if (appName) {
-        const exe = path.join(macosDir, appName, 'Contents', 'MacOS', 'mantis_generated');
-        if (await exists(exe)) return exe;
-      }
-    }
+    const appName = entries.find((entry) => entry.endsWith('.app'));
+    if (!appName) return null;
+    const base = appName.slice(0, -4);
+    const exe = path.join(platformDir, appName, 'Contents', 'MacOS', base);
+    return (await exists(exe)) ? exe : null;
   }
-  const exeName = process.platform === 'win32' ? 'mantis_generated.exe' : 'mantis_generated';
-  const localReleaseExe = path.join(project, '.mantis', 'generated', 'src-tauri', 'target', 'release', exeName);
-  if (await exists(localReleaseExe)) return localReleaseExe;
+  const appDir = entries[0];
+  if (!appDir) return null;
+  const dirPath = path.join(platformDir, appDir);
+  const files = await fs.readdir(dirPath);
+  if (process.platform === 'win32') {
+    const exeName = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.toLowerCase().includes('uninstall'));
+    return exeName ? path.join(dirPath, exeName) : null;
+  }
+  for (const file of files) {
+    const full = path.join(dirPath, file);
+    const stat = await fs.lstat(full);
+    if (stat.isFile() && !file.includes('.') && (stat.mode & 0o111) !== 0) return full;
+  }
   return null;
 }
 
@@ -607,7 +513,7 @@ async function preview(projectInput, options = {}) {
   const out = path.resolve(options.out || path.join(project, 'mantis-dist'));
   let executable = options.rebuild ? null : await findPackagedExecutable(project, out);
   if (!executable) {
-    await build(project, { out, bundles: options.bundles });
+    await build(project, { out });
     executable = await findPackagedExecutable(project, out);
   }
   if (!executable) throw new Error(`Could not locate packaged app executable in ${out}`);

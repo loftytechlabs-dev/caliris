@@ -34,6 +34,11 @@ body {
   background: var(--panel);
   border-bottom: 1px solid var(--border);
   user-select: none;
+  -webkit-app-region: drag;
+}
+
+.topbar button {
+  -webkit-app-region: no-drag;
 }
 
 .brand {
