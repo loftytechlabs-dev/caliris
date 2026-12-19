@@ -8,6 +8,17 @@
     "url": "https://github.com/loftytechlabs-dev/mantis.git"
   },
   "type": "commonjs",
+  "types": "types/mantis.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/mantis.d.ts",
+      "require": "./src/mantis.cjs"
+    },
+    "./types": {
+      "types": "./types/mantis.d.ts"
+    },
+    "./schema": "./schemas/mantis.config.schema.json"
+  },
   "bin": {
     "mantis": "bin/mantis.cjs"
   },
@@ -19,6 +30,8 @@
     "src/",
     "assets/",
     "templates/",
+    "types/",
+    "schemas/",
     "README.md",
     "RELEASE.md",
     "LICENSE"
@@ -30,7 +43,9 @@
     "@electron/packager": "^20.3.1",
     "@resvg/resvg-js": "^2.6.2",
     "electron": "^45.8.2",
+    "electron-updater": "^6.8.11",
     "esbuild": "^0.28.2",
-    "png2icons": "^2.0.1"
+    "png2icons": "^2.0.1",
+    "qrcode-terminal": "^0.12.0"
   }
 }

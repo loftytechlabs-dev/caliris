@@ -23,24 +23,35 @@ The prebuilt Chromium binary is downloaded and cached automatically on first use
 ## Commands
 
 ```sh
-mantis dev [dir] [--url <url>] [--devtools]     # Run live Chromium desktop dev mode
-mantis build [dir] [--out <dir>] [--installer]  # Package desktop app into ./mantis-dist/
+mantis dev [dir] [--url <url>] [--devtools] [--mobile] [--port <port>] [--tunnel] [--no-desktop]
+                                                # Run live Chromium desktop dev mode (+ optional phone LAN forwarding)
+mantis mobile [dir] [--port <port>] [--tunnel] [--url <url>] [--desktop]
+                                                # Forward the app over LAN with QR code to view on your phone
+mantis build [dir] [--out <dir>] [--platform <os>] [--arch <arch>] [--installer]
+                                                # Package desktop app into ./mantis-dist/
 mantis preview [dir] [--out <dir>] [--rebuild]  # Launch the built app (builds first if missing)
 mantis prepare [dir]                            # Generate app shell in .mantis/generated without packaging
+mantis eject [dir] [--out <dir>] [--force]      # Export standalone Electron project into ./mantis-ejected/
+mantis init [dir] [--force]                     # Scaffold mantis.config.json (and mantis-env.d.ts for TS)
+mantis doctor [dir]                             # Check Node, Electron runtime, config, icons, and addons
 mantis setup                                    # Verify / pre-download the prebuilt Chromium runtime
 mantis init-ci [dir]                            # Create .github/workflows/mantis-release.yml for all 3 OSes
 ```
 
+- `--platform`: `darwin` (`macos`), `win32` (`windows`), or `linux`
+- `--arch`: `x64`, `arm64`, `ia32`, `armv7l`, or `universal` (macOS only)
+- `--tunnel`: opens an off-LAN HTTPS tunnel via `cloudflared` or `ngrok` if installed, printing a QR code in the terminal
+
 ## Supported Project Types
 
-- **Plain HTML/CSS/JS folder:** Only `index.html` is required (no `package.json` needed). See [examples/plain](examples/plain).
+- **Plain HTML/CSS/JS folder:** Only `index.html` is required (no `package.json` needed). Static apps are served from a fixed `app://mantis/` origin inside `app.asar`, so `localStorage`, `IndexedDB`, and cookies persist across launches. See [examples/plain](examples/plain).
 - **Frontend frameworks (React, Vue, Vite, SvelteKit, Remix/React Router, Astro, Next.js):** Mantis reads your existing `package.json`, auto-starts your dev server in `mantis dev` (Vite/SvelteKit/Remix on `:5173`, Astro on `:4321`, Next.js on `:3000`), and runs `build` in `mantis build` (looking for `dist/`, `build/`, `out/`, or root `index.html`). See [examples/react-vite](examples/react-vite).
-- **Full-stack Node apps (Express, Fastify, Koa, Hono):** Mantis detects your server entry (`server.js`, `package.json` `main`, etc.) or `.next/standalone/server.js`, bundles pure-JS dependencies into a single `mantis-server.cjs` via `esbuild` (preserving native `.node` addons), serves it via Electron's embedded Node runtime (`ELECTRON_RUN_AS_NODE=1`) on `127.0.0.1:$PORT` with `process.cwd()` pointing to your bundled assets (`public/`, `views/`, `dist/`, `build/`, `out/`), and terminates it cleanly on exit. See [examples/express](examples/express) and [examples/notes](examples/notes).
+- **Full-stack Node apps (Express, Fastify, Koa, Hono):** Mantis detects your server entry (`server.js`, `server.mjs`, `package.json` `main`, etc.) or `.next/standalone/server.js`, bundles pure-JS dependencies via `esbuild` (`mantis-server.cjs` or `mantis-server.mjs` for ESM / top-level `await`), preserves native `.node` addons inside `app.asar.unpacked/backend`, serves it via Electron's embedded Node runtime (`ELECTRON_RUN_AS_NODE=1`) on `127.0.0.1:$PORT` with rotating logs in `logs/backend.log`, protects local endpoints with a per-launch `x-mantis-token` guard (`mantis-guard.cjs`), supports hybrid frontend + backend `mantis dev` with live backend restarts, and terminates cleanly on exit. See [examples/express](examples/express) and [examples/notes](examples/notes).
 
 ### Current Limitations
-- **Host-OS builds:** `mantis build` packages for the OS it runs on (`macos`, `win32`, `linux`). Use `mantis init-ci` to build all three via GitHub Actions.
-- **Verification status:** Built and runtime-tested on **macOS (`x64`)**; Windows and Linux runtime behavior still needs CI matrix verification ([RELEASE.md](RELEASE.md)).
-- **Not yet supported:** Python backends (FastAPI/Flask/Django), multiple simultaneous backend services, and bundled external databases (use embedded storage such as SQLite or `window.mantis.store`).
+- **Cross-OS native addons & installers:** Packaging with `--platform`/`--arch` works across OSes for pure-JS apps, but native `.node` addons and OS-native installers (`.dmg` on macOS, NSIS `.exe` on Windows, `.deb` on Linux) require building on the matching target OS. Use `mantis init-ci` to build all three via GitHub Actions.
+- **Verification status:** Built and runtime-tested on **macOS (`x64`)**; Windows NSIS and Linux `.deb`/headless runtime behavior are wired in CI ([.github/workflows/build-examples.yml](.github/workflows/build-examples.yml)) and need matrix verification ([RELEASE.md](RELEASE.md)).
+- **Not yet supported:** Python backends (FastAPI/Flask/Django), multiple simultaneous backend services, and bundled external databases (use embedded storage such as SQLite, `window.mantis.fs`, or `window.mantis.store`).
 
 ## Benchmarks
 
@@ -55,27 +66,33 @@ Measured on **macOS 26.2 (`x64`)**, **Intel Core i7-9750H (2.60 GHz)**, **16 GB 
 
 - **Notes:**
   - `react-vite` build time includes running `vite build`. `notes` build time includes `hdiutil` `.dmg` compression.
-  - Packaged `.app` size (`~262–269M`) reflects the uncompressed Chromium + Node runtime (`du -sh`); compressed distribution via `.dmg` reduces `Mantis Notes` to `134.0 MB`.
-  - Cold startup includes macOS's first-launch scan of a newly packaged unsigned `.app`; subsequent warm launches bring the Express backend online in `~1.0–1.1s`.
-  - Automated CLI test suite (`npm test`, 14 tests) runs in `~2.6s`.
+  - Packaged `.app` size (`~262–269M`) reflects the uncompressed Chromium + Node runtime (`du -sh`); compressed distribution via `.dmg` reduces `Mantis Notes` to `134.0 MB`, and default `locales: ["en"]` pruning trims unused Electron locale packs during packaging.
+  - Cold startup includes macOS's first-launch scan of a newly packaged unsigned `.app`; subsequent warm launches bring the Express backend online in `~1.0–1.1s` (and cold starts over `500ms` automatically show a lightweight splash window).
+  - Automated CLI test suite (`npm test`, 25 tests) runs in `~3.4s`.
 
 ## Desktop Bridge (`window.mantis`)
 
-Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, origin-checked IPC, and a navigation guard locked to your local origin plus any configured `allowedOrigins`. External links open in the user's default browser. On macOS, Mantis configures standard `appMenu`, `editMenu`, and `windowMenu` entries so Copy/Paste/Undo shortcuts work out of the box.
+Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: false`, default-deny web/device permissions (opt-in via `permissions`), origin-checked IPC restricted to your app's own local origin, and a navigation guard locked to your app origin plus any configured `allowedOrigins` (with optional sandboxed `allowPopups: true` for OAuth flows). External links open in the user's default browser. Window size/position is remembered across launches (`window-state.json`), native right-click context menus are wired automatically, and macOS configures standard `appMenu`, `editMenu`, and `windowMenu` entries.
+
+TypeScript declarations are included at [types/mantis.d.ts](types/mantis.d.ts) (`mantis-desktop/types`) and scaffolded automatically by `mantis init`.
 
 Available in frontend JavaScript via `window.mantis`:
 
 - **App & Deep Links (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `quit()`
-- **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
+- **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
+- **Multi-Window (`window.mantis.windows`):** `open(options)`, `list()`, `focus(id)`, `close(id)`, `send(targetId, channel, payload)`, `onMessage(cb)` *(shares `window.mantis` across same-origin secondary windows and supports `'main'`, `<id>`, or `'all'` messaging)*
 - **Dialogs (`window.mantis.dialog`):** `openFile(options)`, `saveFile(options)`, `message(options)`
+- **Scoped File System (`window.mantis.fs`):** `userDataPath()`, `exists(path)`, `readText(path)`, `writeText(path, content)`, `readBytes(path)`, `writeBytes(path, data)`, `remove(path)`, `list(dirPath)` *(relative paths are jailed to `userData/files`; absolute paths require prior consent via `dialog.openFile` or `dialog.saveFile`)*
+- **Notifications (`window.mantis.notifications`):** `isSupported()`, `show({ title, body, subtitle, silent })`, `onClick(cb)`
 - **Clipboard (`window.mantis.clipboard`):** `readText()`, `writeText(text)`
 - **Shell (`window.mantis.shell`):** `openExternal(url)` (`http`/`https` only)
 - **Persistent KV Store (`window.mantis.store`):** `get(key)`, `set(key, value)`, `delete(key)`, `clear()`, `keys()`, `all()` (stored atomically in `userData/mantis-store.json`)
-- **Auto-Updater (`window.mantis.updater`):** `check()`, `openDownload()`, `onAvailable(cb)`
+- **Tray (`window.mantis.tray`):** `setTooltip(tooltip)`, `onClick(cb)`, `onMenuClick(cb)`
+- **Auto-Updater (`window.mantis.updater`):** `check()`, `download()`, `install()`, `openDownload()`, `onAvailable(cb)`, `onNotAvailable(cb)`, `onProgress(cb)`, `onDownloaded(cb)`, `onError(cb)` *(uses `electron-updater` in packaged apps with graceful release-API fallback)*
 
 ## Configuration (`mantis.config.json`)
 
-Most projects need zero configuration. Add `mantis.config.json` only to customize metadata, icons (`.png` or `.svg`), window geometry, tray, deep links, or updater settings:
+Most projects need zero configuration. Run `mantis init` or add `mantis.config.json` to customize metadata, icons (`.png` or `.svg`), window chrome, splash, tray, deep links, updater, locales, signing, or backend settings (validated against [schemas/mantis.config.schema.json](schemas/mantis.config.schema.json)):
 
 ```json
 {
@@ -90,14 +107,34 @@ Most projects need zero configuration. Add `mantis.config.json` only to customiz
   "singleInstance": true,
   "protocol": "myapp",
   "installer": true,
+  "locales": ["en"],
+  "signing": {
+    "enabled": true,
+    "identity": "Developer ID Application: Example Corp",
+    "hardenedRuntime": true
+  },
+  "splash": {
+    "message": "Starting My App…",
+    "backgroundColor": "#111418",
+    "color": "#eef2f6",
+    "delayMs": 500
+  },
   "tray": {
     "icon": "assets/tray.svg",
     "tooltip": "My App",
-    "hideOnClose": true
+    "hideOnClose": true,
+    "menu": [
+      { "label": "Show / Hide", "action": "toggle" },
+      { "label": "Sync Now", "action": "event", "id": "sync" },
+      { "type": "separator" },
+      { "label": "Quit", "action": "quit" }
+    ]
   },
   "updater": {
     "github": "owner/my-app",
-    "autoCheck": true
+    "autoCheck": true,
+    "autoDownload": true,
+    "autoInstallOnAppQuit": true
   },
   "window": {
     "title": "My App",
@@ -111,17 +148,36 @@ Most projects need zero configuration. Add `mantis.config.json` only to customiz
     "fullscreen": false,
     "decorations": true,
     "center": true,
-    "alwaysOnTop": false
+    "alwaysOnTop": false,
+    "rememberState": true,
+    "backgroundColor": "#111418",
+    "titleBarStyle": "hiddenInset",
+    "titleBarOverlay": {
+      "color": "#111418",
+      "symbolColor": "#ffffff",
+      "height": 36
+    },
+    "vibrancy": "under-window",
+    "backgroundMaterial": "mica"
   },
   "backend": {
     "entry": "server.js",
     "assets": ["public", "views", "dist"],
-    "bundle": true
+    "bundle": true,
+    "format": "cjs",
+    "port": 3000,
+    "auth": true
   },
-  "allowedOrigins": ["https://api.example.com"]
+  "allowedOrigins": ["https://api.example.com"],
+  "allowPopups": false,
+  "permissions": ["clipboard-read"],
+  "electron": {
+    "main": "electron/main.js",
+    "preload": "electron/preload.js"
+  }
 }
 ```
 
-*(Set `"backend": false` to skip backend auto-detection in hybrid projects.)*
+*(Set `"backend": false` to skip backend auto-detection in hybrid projects. If `backend.port` is busy in `mantis dev`, Mantis automatically switches to an available free port.)*
 
 See [RELEASE.md](RELEASE.md) for signing, notarization, and release verification gates before distributing apps publicly.

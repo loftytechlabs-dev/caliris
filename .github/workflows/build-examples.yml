@@ -20,10 +20,18 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm audit --omit=dev --audit-level=high
-      - run: node bin/mantis.cjs build examples/plain
+      - run: node bin/mantis.cjs doctor examples/plain
+      - run: node bin/mantis.cjs doctor examples/notes
+      - run: node bin/mantis.cjs build examples/plain --installer
       - run: node bin/mantis.cjs build examples/react-vite
       - run: node bin/mantis.cjs build examples/express
-      - run: node bin/mantis.cjs build examples/notes
+      - run: node bin/mantis.cjs build examples/notes --installer
+      - name: Smoke test packaged apps (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: node scripts/ci-smoke.cjs
+      - name: Smoke test packaged apps (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum node scripts/ci-smoke.cjs
       - run: npm pack --pack-destination .
       - uses: actions/upload-artifact@v4
         with:

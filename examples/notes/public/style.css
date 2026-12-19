@@ -284,3 +284,44 @@ button.danger {
   color: var(--muted);
   font-size: 12px;
 }
+
+@media (max-width: 720px) {
+  .topbar {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    -webkit-app-region: no-drag;
+  }
+
+  #btn-min,
+  #btn-max,
+  #btn-full,
+  #btn-close {
+    display: none;
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+
+  .sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 32vh;
+  }
+
+  .editor-head {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .editor-panes.split {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+
+  .preview {
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+}

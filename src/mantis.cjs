@@ -1,6 +1,8 @@
 'use strict';
 
+const { watch: fsWatch, accessSync } = require('node:fs');
 const fs = require('node:fs/promises');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
@@ -8,6 +10,7 @@ const { packager } = require('@electron/packager');
 const esbuild = require('esbuild');
 const png2icons = require('png2icons');
 const { Resvg } = require('@resvg/resvg-js');
+const { startMobileForwarder } = require('./mobile-server.cjs');
 
 const SOURCE_EXTENSIONS = new Set([
   '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.json', '.svg', '.png',
@@ -85,10 +88,32 @@ function slug(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'app';
 }
 
-function platformFolder() {
-  if (process.platform === 'darwin') return 'macos';
-  if (process.platform === 'win32') return 'win32';
+function platformFolder(platform = process.platform) {
+  if (platform === 'darwin') return 'macos';
+  if (platform === 'win32') return 'win32';
   return 'linux';
+}
+
+function normalizePlatform(input) {
+  if (!input) return process.platform;
+  const val = String(input).toLowerCase();
+  if (val === 'macos' || val === 'mac' || val === 'darwin') return 'darwin';
+  if (val === 'windows' || val === 'win' || val === 'win32') return 'win32';
+  if (val === 'linux') return 'linux';
+  throw new Error(`Unsupported platform: ${input}. Expected darwin (macos), win32 (windows), or linux.`);
+}
+
+function validateBuildTarget(platformInput, archInput) {
+  const platform = normalizePlatform(platformInput);
+  const arch = archInput ? String(archInput).toLowerCase() : process.arch;
+  const allowedArchs = new Set(['x64', 'arm64', 'ia32', 'armv7l', 'universal']);
+  if (!allowedArchs.has(arch)) {
+    throw new Error(`Unsupported arch: ${arch}. Expected one of: x64, arm64, ia32, armv7l, universal.`);
+  }
+  if (arch === 'universal' && platform !== 'darwin') {
+    throw new Error('universal architecture is only supported for macOS (darwin) builds');
+  }
+  return { platform, arch };
 }
 
 function getElectronBinary() {
@@ -134,7 +159,27 @@ function validateBackendConfig(config) {
     throw new Error('backend.assets must be an array of project paths');
   }
   assets.forEach(x => validateRelativePath(x, 'backend.assets item'));
-  return { entry: explicit.entry, assets, bundle: explicit.bundle !== false };
+  let port = null;
+  if (explicit.port !== undefined) {
+    if (!Number.isInteger(explicit.port) || explicit.port < 1 || explicit.port > 65535) {
+      throw new Error('backend.port must be an integer between 1 and 65535');
+    }
+    port = explicit.port;
+  }
+  if (explicit.auth !== undefined && typeof explicit.auth !== 'boolean') {
+    throw new Error('backend.auth must be a boolean');
+  }
+  if (explicit.format !== undefined && !['cjs', 'esm'].includes(explicit.format)) {
+    throw new Error('backend.format must be "cjs" or "esm"');
+  }
+  return {
+    entry: explicit.entry,
+    assets,
+    bundle: explicit.bundle !== false,
+    format: explicit.format || null,
+    port,
+    auth: explicit.auth !== false,
+  };
 }
 
 async function detectBackend(project, config, pkg) {
@@ -164,7 +209,16 @@ async function detectBackend(project, config, pkg) {
   if (!(await exists(path.join(project, entry)))) throw new Error(`Backend entry does not exist: ${entry}`);
   await assertInsideProject(project, path.join(project, entry), 'backend.entry');
   const assets = explicit?.assets || ['public', 'views', 'dist', 'build', 'out'];
-  return { entry, assets, bundle: explicit ? explicit.bundle : true };
+  const inferredFormat = entry.endsWith('.mjs') || entry.endsWith('.mts') || pkg.type === 'module' ? 'esm' : 'cjs';
+  return {
+    entry,
+    assets,
+    bundle: explicit ? explicit.bundle : true,
+    format: explicit?.format || inferredFormat,
+    explicitFormat: Boolean(explicit?.format),
+    port: explicit ? explicit.port : null,
+    auth: explicit ? explicit.auth : true,
+  };
 }
 
 function detectFrameworkDev(pkg, manager) {
@@ -177,6 +231,15 @@ function detectFrameworkDev(pkg, manager) {
   }
   return null;
 }
+
+const TITLE_BAR_STYLES = new Set(['default', 'hidden', 'hiddenInset', 'customButtonsOnHover']);
+const VIBRANCY_MODES = new Set([
+  'appearance-based', 'titlebar', 'selection', 'menu', 'popover', 'sidebar',
+  'header', 'sheet', 'window', 'hud', 'fullscreen-ui', 'tooltip', 'content',
+  'under-window', 'under-page',
+]);
+const BACKGROUND_MATERIALS = new Set(['auto', 'none', 'mica', 'acrylic', 'tabbed']);
+const TRAY_ACTIONS = new Set(['toggle', 'show', 'hide', 'quit', 'event']);
 
 function validateWindowConfig(raw, defaultTitle) {
   if (raw === undefined) return { title: defaultTitle, width: 1000, height: 700, minWidth: 500, minHeight: 360 };
@@ -192,13 +255,79 @@ function validateWindowConfig(raw, defaultTitle) {
       win[key] = raw[key];
     }
   }
-  for (const key of ['resizable', 'fullscreen', 'decorations', 'center', 'alwaysOnTop']) {
+  for (const key of ['resizable', 'fullscreen', 'decorations', 'center', 'alwaysOnTop', 'rememberState']) {
     if (raw[key] !== undefined) {
       if (typeof raw[key] !== 'boolean') throw new Error(`window.${key} must be a boolean`);
       win[key] = raw[key];
     }
   }
+  if (raw.backgroundColor !== undefined) {
+    if (typeof raw.backgroundColor !== 'string' || !raw.backgroundColor.trim()) {
+      throw new Error('window.backgroundColor must be a non-empty color string');
+    }
+    win.backgroundColor = raw.backgroundColor.trim();
+  }
+  if (raw.titleBarStyle !== undefined) {
+    if (!TITLE_BAR_STYLES.has(raw.titleBarStyle)) {
+      throw new Error(`window.titleBarStyle must be one of: ${[...TITLE_BAR_STYLES].join(', ')}`);
+    }
+    win.titleBarStyle = raw.titleBarStyle;
+  }
+  if (raw.titleBarOverlay !== undefined) {
+    if (typeof raw.titleBarOverlay === 'boolean') {
+      win.titleBarOverlay = raw.titleBarOverlay;
+    } else if (raw.titleBarOverlay && typeof raw.titleBarOverlay === 'object' && !Array.isArray(raw.titleBarOverlay)) {
+      const overlay = {};
+      if (raw.titleBarOverlay.color !== undefined) {
+        if (typeof raw.titleBarOverlay.color !== 'string') throw new Error('window.titleBarOverlay.color must be a string');
+        overlay.color = raw.titleBarOverlay.color;
+      }
+      if (raw.titleBarOverlay.symbolColor !== undefined) {
+        if (typeof raw.titleBarOverlay.symbolColor !== 'string') throw new Error('window.titleBarOverlay.symbolColor must be a string');
+        overlay.symbolColor = raw.titleBarOverlay.symbolColor;
+      }
+      if (raw.titleBarOverlay.height !== undefined) {
+        if (!Number.isInteger(raw.titleBarOverlay.height) || raw.titleBarOverlay.height <= 0) {
+          throw new Error('window.titleBarOverlay.height must be a positive integer');
+        }
+        overlay.height = raw.titleBarOverlay.height;
+      }
+      win.titleBarOverlay = overlay;
+    } else {
+      throw new Error('window.titleBarOverlay must be a boolean or an object');
+    }
+  }
+  if (raw.vibrancy !== undefined) {
+    if (!VIBRANCY_MODES.has(raw.vibrancy)) {
+      throw new Error(`window.vibrancy must be a valid macOS vibrancy mode`);
+    }
+    win.vibrancy = raw.vibrancy;
+  }
+  if (raw.backgroundMaterial !== undefined) {
+    if (!BACKGROUND_MATERIALS.has(raw.backgroundMaterial)) {
+      throw new Error(`window.backgroundMaterial must be one of: ${[...BACKGROUND_MATERIALS].join(', ')}`);
+    }
+    win.backgroundMaterial = raw.backgroundMaterial;
+  }
   return win;
+}
+
+function validateSplashConfig(raw) {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'boolean') return raw ? {} : false;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('splash must be a boolean or an object');
+  const out = {};
+  for (const key of ['title', 'message', 'backgroundColor', 'color']) {
+    if (raw[key] !== undefined) {
+      if (typeof raw[key] !== 'string') throw new Error(`splash.${key} must be a string`);
+      out[key] = raw[key];
+    }
+  }
+  if (raw.delayMs !== undefined) {
+    if (!Number.isInteger(raw.delayMs) || raw.delayMs < 0) throw new Error('splash.delayMs must be a non-negative integer');
+    out.delayMs = raw.delayMs;
+  }
+  return out;
 }
 
 function validateAllowedOrigins(raw) {
@@ -223,11 +352,39 @@ function validateTrayConfig(raw, defaultTitle) {
   if (raw.icon !== undefined) validateRelativePath(raw.icon, 'tray.icon');
   if (raw.tooltip !== undefined && typeof raw.tooltip !== 'string') throw new Error('tray.tooltip must be a string');
   if (raw.hideOnClose !== undefined && typeof raw.hideOnClose !== 'boolean') throw new Error('tray.hideOnClose must be a boolean');
+  let menu;
+  if (raw.menu !== undefined) {
+    if (!Array.isArray(raw.menu)) throw new Error('tray.menu must be an array');
+    menu = raw.menu.map((item, idx) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`tray.menu[${idx}] must be an object`);
+      }
+      if (item.type === 'separator') return { type: 'separator' };
+      if (typeof item.label !== 'string' || !item.label.trim()) {
+        throw new Error(`tray.menu[${idx}].label must be a non-empty string`);
+      }
+      const action = item.action || 'event';
+      if (!TRAY_ACTIONS.has(action)) {
+        throw new Error(`tray.menu[${idx}].action must be one of: ${[...TRAY_ACTIONS].join(', ')}`);
+      }
+      const out = { label: item.label, action };
+      if (item.id !== undefined) {
+        if (typeof item.id !== 'string' || !item.id.trim()) throw new Error(`tray.menu[${idx}].id must be a non-empty string`);
+        out.id = item.id;
+      }
+      if (item.accelerator !== undefined) {
+        if (typeof item.accelerator !== 'string') throw new Error(`tray.menu[${idx}].accelerator must be a string`);
+        out.accelerator = item.accelerator;
+      }
+      return out;
+    });
+  }
   return {
     enabled: true,
     tooltip: raw.tooltip || defaultTitle,
     hideOnClose: raw.hideOnClose !== false,
     icon: raw.icon || null,
+    ...(menu ? { menu } : {}),
   };
 }
 
@@ -253,11 +410,102 @@ function validateUpdaterConfig(raw) {
   } else {
     throw new Error('updater requires either "github" ("owner/repo") or "url"');
   }
+  if (raw.autoDownload !== undefined && typeof raw.autoDownload !== 'boolean') {
+    throw new Error('updater.autoDownload must be a boolean');
+  }
+  if (raw.autoInstallOnAppQuit !== undefined && typeof raw.autoInstallOnAppQuit !== 'boolean') {
+    throw new Error('updater.autoInstallOnAppQuit must be a boolean');
+  }
   return {
     github: raw.github || null,
     url: raw.url || null,
     autoCheck: raw.autoCheck !== false,
+    ...(raw.autoDownload !== undefined ? { autoDownload: raw.autoDownload } : {}),
+    ...(raw.autoInstallOnAppQuit !== undefined ? { autoInstallOnAppQuit: raw.autoInstallOnAppQuit } : {}),
   };
+}
+
+const ALLOWED_PERMISSIONS = new Set([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'media',
+  'display-capture',
+  'mediaKeySystem',
+  'geolocation',
+  'notifications',
+  'midi',
+  'midiSysex',
+  'pointerLock',
+  'fullscreen',
+  'openExternal',
+  'idle-detection',
+  'window-management',
+  'local-fonts',
+  'storage-access',
+]);
+
+function validatePermissionsConfig(raw) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string')) {
+    throw new Error('permissions must be an array of permission names');
+  }
+  const normalized = [];
+  for (const perm of raw) {
+    if (!ALLOWED_PERMISSIONS.has(perm)) {
+      throw new Error(`Unsupported permission "${perm}". Allowed: ${[...ALLOWED_PERMISSIONS].join(', ')}`);
+    }
+    if (!normalized.includes(perm)) normalized.push(perm);
+  }
+  return normalized;
+}
+
+function validateLocalesConfig(raw) {
+  if (raw === undefined) return ['en'];
+  if (raw === '*') return '*';
+  if (!Array.isArray(raw) || !raw.length || !raw.every((x) => typeof x === 'string' && x.trim())) {
+    throw new Error('locales must be "*" or a non-empty array of locale codes (e.g. ["en", "es"])');
+  }
+  const normalized = raw.map((x) => x.trim());
+  return normalized.includes('*') ? '*' : normalized;
+}
+
+function validateElectronConfig(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('electron must be an object with optional main/preload paths');
+  }
+  const out = {};
+  if (raw.main !== undefined) {
+    validateRelativePath(raw.main, 'electron.main');
+    out.main = raw.main;
+  }
+  if (raw.preload !== undefined) {
+    validateRelativePath(raw.preload, 'electron.preload');
+    out.preload = raw.preload;
+  }
+  return out.main || out.preload ? out : null;
+}
+
+function validateSigningConfig(raw) {
+  if (raw === undefined || raw === false) return null;
+  if (raw === true) return { enabled: true };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('signing must be a boolean or an object');
+  }
+  const out = { enabled: raw.enabled !== false };
+  if (raw.identity !== undefined) {
+    if (typeof raw.identity !== 'string' || !raw.identity.trim()) throw new Error('signing.identity must be a non-empty string');
+    out.identity = raw.identity.trim();
+  }
+  if (raw.entitlements !== undefined) {
+    validateRelativePath(raw.entitlements, 'signing.entitlements');
+    out.entitlements = raw.entitlements;
+  }
+  if (raw.hardenedRuntime !== undefined) {
+    if (typeof raw.hardenedRuntime !== 'boolean') throw new Error('signing.hardenedRuntime must be a boolean');
+    out.hardenedRuntime = raw.hardenedRuntime;
+  }
+  return out;
 }
 
 async function copyDirectoryFiltered(source, destination, rootFilter) {
@@ -338,28 +586,70 @@ async function copyFullBackend(project, destination, backend) {
   return backend.entry;
 }
 
+function backendEsbuildOptions(project, backend, format, outfile, nativePkgs, plugins) {
+  return {
+    entryPoints: [path.join(project, backend.entry)],
+    bundle: true,
+    platform: 'node',
+    format,
+    outfile,
+    external: ['electron', ...nativePkgs],
+    logLevel: 'silent',
+    ...(format === 'esm'
+      ? {
+          banner: {
+            js: 'import { createRequire as __mantisCreateRequire } from "node:module"; const require = __mantisCreateRequire(import.meta.url);',
+          },
+        }
+      : {}),
+    ...(plugins ? { plugins } : {}),
+  };
+}
+
 async function prepareBackend(project, destination, backend) {
   await fs.mkdir(destination, { recursive: true });
   const nodeModules = path.join(project, 'node_modules');
   const nativePkgs = await findNativeAddonPackages(nodeModules);
+  const templateDir = path.join(__dirname, '..', 'templates', 'electron');
+
+  const copyGuardIfNeeded = async () => {
+    if (backend.auth !== false) {
+      await fs.copyFile(path.join(templateDir, 'mantis-guard.cjs'), path.join(destination, 'mantis-guard.cjs'));
+    }
+  };
 
   if (!backend.bundle) {
-    return copyFullBackend(project, destination, backend);
+    const entry = await copyFullBackend(project, destination, backend);
+    await copyGuardIfNeeded();
+    return entry;
   }
 
-  const outBundle = path.join(destination, 'mantis-server.cjs');
+  let usedFormat = backend.format === 'esm' ? 'esm' : 'cjs';
+  let outFileName = usedFormat === 'esm' ? 'mantis-server.mjs' : 'mantis-server.cjs';
+  let outBundle = path.join(destination, outFileName);
   try {
-    await esbuild.build({
-      entryPoints: [path.join(project, backend.entry)],
-      bundle: true,
-      platform: 'node',
-      format: 'cjs',
-      outfile: outBundle,
-      external: ['electron', ...nativePkgs],
-      logLevel: 'silent',
-    });
-  } catch {
-    return copyFullBackend(project, destination, backend);
+    await esbuild.build(backendEsbuildOptions(project, backend, usedFormat, outBundle, nativePkgs));
+  } catch (err) {
+    if (usedFormat === 'cjs' && !backend.explicitFormat) {
+      try {
+        usedFormat = 'esm';
+        outFileName = 'mantis-server.mjs';
+        outBundle = path.join(destination, outFileName);
+        await esbuild.build(backendEsbuildOptions(project, backend, 'esm', outBundle, nativePkgs));
+      } catch (esmErr) {
+        await fs.rm(path.join(destination, 'mantis-server.cjs'), { force: true });
+        await fs.rm(outBundle, { force: true });
+        console.warn(`Mantis: esbuild backend bundling failed (${esmErr.message}); copying backend files directly`);
+        const entry = await copyFullBackend(project, destination, backend);
+        await copyGuardIfNeeded();
+        return entry;
+      }
+    } else {
+      console.warn(`Mantis: esbuild backend bundling failed (${err.message}); copying backend files directly`);
+      const entry = await copyFullBackend(project, destination, backend);
+      await copyGuardIfNeeded();
+      return entry;
+    }
   }
 
   for (const asset of backend.assets) {
@@ -378,7 +668,8 @@ async function prepareBackend(project, destination, backend) {
       await fs.cp(srcPkg, path.join(destination, 'node_modules', pkgName), { recursive: true, dereference: true });
     }
   }
-  return 'mantis-server.cjs';
+  await copyGuardIfNeeded();
+  return outFileName;
 }
 
 async function renderPngBuffer(project, filePath, label) {
@@ -445,13 +736,23 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     identifier,
     window: options.window || { title: name, width: 1000, height: 700, minWidth: 500, minHeight: 360 },
     allowedOrigins: options.allowedOrigins || [],
+    ...(options.allowPopups ? { allowPopups: true } : {}),
+    ...(options.permissions !== undefined ? { permissions: options.permissions } : {}),
+    ...(options.electron?.main ? { hasUserMain: true } : {}),
     tray: options.tray || null,
     singleInstance: Boolean(options.singleInstance),
     protocol: options.protocol || null,
     updater: options.updater || null,
+    ...(options.splash !== undefined ? { splash: options.splash } : {}),
     devUrl: options.devUrl || null,
     devMode: Boolean(options.devMode),
-    backend: bundledEntry ? { entry: bundledEntry } : null,
+    backend: bundledEntry
+      ? {
+          entry: bundledEntry,
+          ...(backend.port ? { port: backend.port } : {}),
+          ...(backend.auth === false ? { auth: false } : {}),
+        }
+      : null,
   };
 
   const pkgJson = {
@@ -462,13 +763,70 @@ async function writeGenerated(project, name, version, identifier, frontend, back
   };
 
   const templateDir = path.join(__dirname, '..', 'templates', 'electron');
-  await Promise.all([
+  const preloadOut = path.join(generated, 'preload.js');
+  const preloadTask = options.electron?.preload
+    ? esbuild.build({
+        stdin: {
+          contents: `${JSON.stringify(path.join(templateDir, 'preload.js')).replace(/^/, 'require(')});\nrequire(${JSON.stringify(path.join(project, options.electron.preload))});\n`,
+          resolveDir: project,
+          loader: 'js',
+        },
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        outfile: preloadOut,
+        external: ['electron'],
+        logLevel: 'silent',
+      })
+    : fs.copyFile(path.join(templateDir, 'preload.js'), preloadOut);
+
+  const writeTasks = [
     fs.copyFile(path.join(templateDir, 'main.js'), path.join(generated, 'main.js')),
-    fs.copyFile(path.join(templateDir, 'preload.js'), path.join(generated, 'preload.js')),
+    preloadTask,
     fs.writeFile(path.join(generated, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n'),
     fs.writeFile(path.join(generated, 'mantis.runtime.json'), JSON.stringify(runtimeConfig, null, 2) + '\n'),
     writeIcons(project, generated, options.icon, options.tray?.icon),
-  ]);
+  ];
+
+  if (options.electron?.main) {
+    const nativePkgs = await findNativeAddonPackages(path.join(project, 'node_modules'));
+    writeTasks.push(
+      esbuild.build({
+        entryPoints: [path.join(project, options.electron.main)],
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        outfile: path.join(generated, 'user-main.cjs'),
+        external: ['electron', ...nativePkgs],
+        logLevel: 'silent',
+      })
+    );
+  }
+
+  if (options.updater) {
+    const cacheDirName = `${slug(name)}-updater`;
+    let updateYaml = '';
+    if (options.updater.github) {
+      const [owner, repo] = options.updater.github.split('/');
+      updateYaml = `provider: github\nowner: ${owner}\nrepo: ${repo}\nupdaterCacheDirName: ${cacheDirName}\n`;
+    } else {
+      updateYaml = `provider: generic\nurl: ${options.updater.url}\nupdaterCacheDirName: ${cacheDirName}\n`;
+    }
+    writeTasks.push(
+      fs.writeFile(path.join(generated, 'app-update.yml'), updateYaml),
+      esbuild.build({
+        entryPoints: [require.resolve('electron-updater')],
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        outfile: path.join(generated, 'electron-updater.cjs'),
+        external: ['electron'],
+        logLevel: 'silent',
+      })
+    );
+  }
+
+  await Promise.all(writeTasks);
 
   return generated;
 }
@@ -486,10 +844,28 @@ async function prepare(projectInput, prepareOptions = {}) {
   const identifier = config.identifier || `app.mantis.${appSegment}`;
   if (!/^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/.test(identifier)) throw new Error('Invalid app identifier');
   const windowConfig = validateWindowConfig(config.window, name);
+  const splash = validateSplashConfig(config.splash);
   const allowedOrigins = validateAllowedOrigins(config.allowedOrigins);
   const tray = validateTrayConfig(config.tray, name);
   const protocol = validateProtocol(config.protocol);
   const updater = validateUpdaterConfig(config.updater);
+  const locales = validateLocalesConfig(config.locales);
+  const signing = validateSigningConfig(config.signing);
+  const permissions = validatePermissionsConfig(config.permissions);
+  const electronConfig = validateElectronConfig(config.electron);
+  if (electronConfig?.main) {
+    const mainFile = path.join(project, electronConfig.main);
+    if (!(await exists(mainFile))) throw new Error(`electron.main does not exist: ${electronConfig.main}`);
+    await assertInsideProject(project, mainFile, 'electron.main');
+  }
+  if (electronConfig?.preload) {
+    const preloadFile = path.join(project, electronConfig.preload);
+    if (!(await exists(preloadFile))) throw new Error(`electron.preload does not exist: ${electronConfig.preload}`);
+    await assertInsideProject(project, preloadFile, 'electron.preload');
+  }
+  if (config.allowPopups !== undefined && typeof config.allowPopups !== 'boolean') {
+    throw new Error('allowPopups must be a boolean');
+  }
   if (config.singleInstance !== undefined && typeof config.singleInstance !== 'boolean') {
     throw new Error('singleInstance must be a boolean');
   }
@@ -543,7 +919,11 @@ async function prepare(projectInput, prepareOptions = {}) {
 
   const generated = await writeGenerated(project, name, version, identifier, frontend, backend, {
     window: windowConfig,
+    splash,
     allowedOrigins,
+    allowPopups: Boolean(config.allowPopups),
+    permissions,
+    electron: electronConfig,
     tray,
     singleInstance: Boolean(config.singleInstance),
     protocol,
@@ -567,6 +947,8 @@ async function prepare(projectInput, prepareOptions = {}) {
     tray,
     protocol,
     updater,
+    locales,
+    signing,
     devUrl,
     devCommand,
   };
@@ -592,33 +974,390 @@ async function setup() {
   console.log(`Mantis: prebuilt Chromium runtime ready (${electronBin})`);
 }
 
+async function startBackendDevWatch(prepared) {
+  if (!prepared.backend) return () => {};
+  const backendDir = path.join(prepared.generated, 'backend');
+  const reloadMarker = path.join(backendDir, '.mantis-reload');
+  const writeReload = async (type) => {
+    await fs.writeFile(reloadMarker, JSON.stringify({ type, ts: Date.now() })).catch(() => {});
+  };
+  const watchers = [];
+  let esbuildCtx = null;
+
+  const hasEsmBundle = await exists(path.join(backendDir, 'mantis-server.mjs'));
+  const hasCjsBundle = await exists(path.join(backendDir, 'mantis-server.cjs'));
+  if (prepared.backend.bundle && (hasEsmBundle || hasCjsBundle)) {
+    const nativePkgs = await findNativeAddonPackages(path.join(prepared.project, 'node_modules'));
+    const format = hasEsmBundle ? 'esm' : 'cjs';
+    const outfile = path.join(backendDir, hasEsmBundle ? 'mantis-server.mjs' : 'mantis-server.cjs');
+    let buildCount = 0;
+    try {
+      esbuildCtx = await esbuild.context(
+        backendEsbuildOptions(prepared.project, prepared.backend, format, outfile, nativePkgs, [
+          {
+            name: 'mantis-dev-reload',
+            setup(buildApi) {
+              buildApi.onEnd((result) => {
+                buildCount += 1;
+                if (buildCount === 1) return;
+                if (result.errors.length) {
+                  console.error('Mantis: backend rebuild error:', result.errors[0].text);
+                  return;
+                }
+                console.log('Mantis: backend updated, restarting server');
+                writeReload('server');
+              });
+            },
+          },
+        ])
+      );
+      await esbuildCtx.watch();
+    } catch {
+      esbuildCtx = null;
+    }
+  }
+
+  for (const asset of prepared.backend.assets || []) {
+    const srcAsset = path.join(prepared.project, asset);
+    if (!(await exists(srcAsset))) continue;
+    let timer = null;
+    try {
+      const watcher = fsWatch(srcAsset, { recursive: true }, () => {
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+          try {
+            await copyDirectoryFiltered(srcAsset, path.join(backendDir, asset), false);
+            await writeReload('asset');
+          } catch {}
+        }, 120);
+      });
+      watchers.push(watcher);
+    } catch {}
+  }
+
+  if (!esbuildCtx) {
+    const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+    let timer = null;
+    try {
+      const watcher = fsWatch(prepared.project, { recursive: true }, (_event, filename) => {
+        if (filename) {
+          const top = String(filename).split(/[\\/]/)[0];
+          if (top.startsWith('.') || blocked.has(top)) return;
+        }
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+          try {
+            await prepareBackend(prepared.project, backendDir, prepared.backend);
+            console.log('Mantis: backend files updated, restarting server');
+            await writeReload('server');
+          } catch {}
+        }, 150);
+      });
+      watchers.push(watcher);
+    } catch {}
+  }
+
+  return async () => {
+    for (const w of watchers) {
+      try { w.close(); } catch {}
+    }
+    if (esbuildCtx) {
+      await esbuildCtx.dispose().catch(() => {});
+    }
+  };
+}
+
+async function getAvailablePort(preferredPort = 0) {
+  const tryListen = (port) => new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', reject);
+    srv.listen(port, '127.0.0.1', () => {
+      const { port: bound } = srv.address();
+      srv.close(() => resolve(bound));
+    });
+  });
+  if (preferredPort) {
+    return tryListen(preferredPort).catch(() => tryListen(0));
+  }
+  return tryListen(0);
+}
+
 async function dev(projectInput, options = {}) {
   const electronBin = getElectronBinary();
   const prepared = await prepare(projectInput, { mode: 'dev', url: options.url });
   let devServer = null;
+  let mobileForwarder = null;
+  const stopBackendWatch = await startBackendDevWatch(prepared);
+  let backendPort = null;
+  if (prepared.backend && (prepared.backend.port || options.mobile)) {
+    backendPort = await getAvailablePort(prepared.backend.port || 0);
+    if (prepared.backend.port && backendPort !== prepared.backend.port) {
+      console.log(`Mantis: port ${prepared.backend.port} is in use; using port ${backendPort}`);
+    }
+  }
+  const backendEnv = backendPort
+    ? {
+        MANTIS_BACKEND_PORT: String(backendPort),
+        MANTIS_BACKEND_URL: `http://127.0.0.1:${backendPort}`,
+      }
+    : {};
   if (prepared.devCommand) {
     const [cmd, ...args] = prepared.devCommand;
     const target = resolveSpawn(cmd, args);
     console.log(`Mantis: starting dev server (${prepared.devCommand.join(' ')})`);
-    devServer = spawn(target.bin, target.args, { cwd: prepared.project, stdio: 'inherit', shell: false });
+    devServer = spawn(target.bin, target.args, {
+      cwd: prepared.project,
+      env: { ...process.env, ...backendEnv },
+      stdio: 'inherit',
+      shell: false,
+    });
   }
   try {
     if (prepared.devCommand && prepared.devUrl) {
       await waitForUrl(prepared.devUrl);
     }
-    console.log(`Mantis: launching Chromium dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''}`);
-    await run(electronBin, [prepared.generated], prepared.project, {
-      MANTIS_DEV_MODE: '1',
-      ...(options.devtools ? { MANTIS_OPEN_DEVTOOLS: '1' } : {}),
-    });
+    if (options.mobile) {
+      mobileForwarder = await startMobileForwarder(prepared, {
+        port: options.port,
+        tunnel: Boolean(options.tunnel),
+        backendPort,
+        manageBackend: Boolean(options.noDesktop),
+        electronBin,
+      });
+    }
+    if (options.noDesktop) {
+      console.log('Mantis Mobile: press Ctrl+C to stop forwarding.');
+      await new Promise((resolve) => {
+        const stop = () => {
+          process.removeListener('SIGINT', stop);
+          process.removeListener('SIGTERM', stop);
+          resolve();
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
+    } else {
+      console.log(`Mantis: launching Chromium dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''}`);
+      await run(electronBin, [prepared.generated], prepared.project, {
+        MANTIS_DEV_MODE: '1',
+        ...backendEnv,
+        ...(options.devtools ? { MANTIS_OPEN_DEVTOOLS: '1' } : {}),
+      });
+    }
   } finally {
+    if (mobileForwarder) await mobileForwarder.close().catch(() => {});
+    await stopBackendWatch();
     if (devServer && !devServer.killed) devServer.kill();
   }
 }
 
-async function createInstaller(targetPlatformOut, prepared) {
+async function mobile(projectInput, options = {}) {
+  return dev(projectInput, {
+    ...options,
+    mobile: true,
+    noDesktop: options.desktop ? false : (options.noDesktop !== false),
+  });
+}
+
+function shouldKeepLocale(entryBase, keepList) {
+  const lower = entryBase.toLowerCase();
+  const baseLang = lower.split(/[-_]/)[0];
+  return keepList.some((item) => {
+    const k = item.toLowerCase().replace('_', '-');
+    const norm = lower.replace('_', '-');
+    return norm === k || baseLang === k || norm.startsWith(`${k}-`);
+  });
+}
+
+async function pruneDirEntries(dir, suffix, keepList) {
+  if (!(await exists(dir))) return 0;
+  const entries = await fs.readdir(dir);
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith(suffix)) continue;
+    const base = entry.slice(0, -suffix.length);
+    if (!shouldKeepLocale(base, keepList)) {
+      await fs.rm(path.join(dir, entry), { recursive: true, force: true });
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+async function pruneElectronLocales({ buildPath, platform }, locales = ['en']) {
+  if (locales === '*') return 0;
+  const keepList = Array.isArray(locales) && locales.length ? locales : ['en'];
+  let removed = 0;
+  if (platform === 'darwin') {
+    removed += await pruneDirEntries(path.join(buildPath, 'Electron.app', 'Contents', 'Resources'), '.lproj', keepList);
+    removed += await pruneDirEntries(
+      path.join(buildPath, 'Electron.app', 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Resources'),
+      '.lproj',
+      keepList
+    );
+  } else {
+    removed += await pruneDirEntries(path.join(buildPath, 'locales'), '.pak', keepList);
+  }
+  return removed;
+}
+
+async function commandExists(cmd) {
+  const checker = process.platform === 'win32' ? 'where' : 'which';
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(checker, [cmd], { stdio: 'ignore', shell: false });
+      child.once('error', reject);
+      child.once('close', (code) => (code === 0 ? resolve() : reject(new Error('not found'))));
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function debArchitecture(arch) {
+  if (arch === 'x64') return 'amd64';
+  if (arch === 'arm64') return 'arm64';
+  if (arch === 'ia32') return 'i386';
+  if (arch === 'armv7l') return 'armhf';
+  return arch;
+}
+
+async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
   const baseName = `${slug(prepared.name)}-${prepared.version}`;
-  if (process.platform === 'darwin') {
+  const entries = await fs.readdir(targetPlatformOut);
+  const appDir = entries.find((e) => !e.endsWith('.zip') && !e.endsWith('.exe'));
+  if (!appDir) return null;
+  const fullAppDir = path.join(targetPlatformOut, appDir);
+
+  if (await commandExists('makensis')) {
+    const setupOut = path.join(targetPlatformOut, `${baseName}-setup-${targetArch}.exe`);
+    const nsisDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-nsis-'));
+    try {
+      const files = await fs.readdir(fullAppDir);
+      const exeName = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.toLowerCase().includes('uninstall')) || `${prepared.name}.exe`;
+      const iconPath = path.join(prepared.generated, 'icon.ico');
+      const nsiScript = [
+        `!include "MUI2.nsh"`,
+        `Name "${prepared.name}"`,
+        `OutFile "${setupOut}"`,
+        `InstallDir "$LOCALAPPDATA\\Programs\\${slug(prepared.name)}"`,
+        `RequestExecutionLevel user`,
+        `!define MUI_ICON "${iconPath}"`,
+        `!insertmacro MUI_PAGE_DIRECTORY`,
+        `!insertmacro MUI_PAGE_INSTFILES`,
+        `!insertmacro MUI_UNPAGE_CONFIRM`,
+        `!insertmacro MUI_UNPAGE_INSTFILES`,
+        `!insertmacro MUI_LANGUAGE "English"`,
+        `Section "Install"`,
+        `  SetOutPath "$INSTDIR"`,
+        `  File /r "${fullAppDir}\\*.*"`,
+        `  WriteUninstaller "$INSTDIR\\Uninstall.exe"`,
+        `  CreateDirectory "$SMPROGRAMS\\${prepared.name}"`,
+        `  CreateShortcut "$SMPROGRAMS\\${prepared.name}\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
+        `  CreateShortcut "$DESKTOP\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
+        `SectionEnd`,
+        `Section "Uninstall"`,
+        `  Delete "$DESKTOP\\${prepared.name}.lnk"`,
+        `  RMDir /r "$SMPROGRAMS\\${prepared.name}"`,
+        `  RMDir /r "$INSTDIR"`,
+        `SectionEnd`,
+      ].join('\n');
+      const nsiFile = path.join(nsisDir, 'installer.nsi');
+      await fs.writeFile(nsiFile, nsiScript);
+      console.log(`Mantis: creating Windows NSIS installer (${path.basename(setupOut)})`);
+      await run('makensis', [nsiFile], targetPlatformOut);
+      return setupOut;
+    } finally {
+      await fs.rm(nsisDir, { recursive: true, force: true });
+    }
+  }
+
+  const zipOut = path.join(targetPlatformOut, `${baseName}-win32-${targetArch}.zip`);
+  console.log(`Mantis: makensis not found; creating Windows ZIP archive (${path.basename(zipOut)})`);
+  await run('powershell', ['-NoProfile', '-Command', `Compress-Archive -Path '${fullAppDir}' -DestinationPath '${zipOut}' -Force`], targetPlatformOut);
+  return zipOut;
+}
+
+async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
+  const baseName = `${slug(prepared.name)}-${prepared.version}`;
+  const entries = await fs.readdir(targetPlatformOut);
+  const appDir = entries.find((e) => !e.endsWith('.tar.gz') && !e.endsWith('.deb'));
+  if (!appDir) return null;
+  const fullAppDir = path.join(targetPlatformOut, appDir);
+
+  let debOut = null;
+  if (await commandExists('dpkg-deb')) {
+    const appSlug = slug(prepared.name);
+    const debArch = debArchitecture(targetArch);
+    debOut = path.join(targetPlatformOut, `${baseName}-linux-${debArch}.deb`);
+    const debStage = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-deb-'));
+    try {
+      const files = await fs.readdir(fullAppDir);
+      let execName = appSlug;
+      for (const file of files) {
+        const st = await fs.lstat(path.join(fullAppDir, file));
+        if (st.isFile() && !file.includes('.') && (st.mode & 0o111) !== 0) {
+          execName = file;
+          break;
+        }
+      }
+      const installOptDir = path.join(debStage, 'opt', appSlug);
+      await fs.mkdir(path.join(debStage, 'DEBIAN'), { recursive: true });
+      await fs.mkdir(path.join(debStage, 'usr', 'bin'), { recursive: true });
+      await fs.mkdir(path.join(debStage, 'usr', 'share', 'applications'), { recursive: true });
+      await fs.mkdir(path.join(debStage, 'usr', 'share', 'icons', 'hicolor', '512x512', 'apps'), { recursive: true });
+      await fs.cp(fullAppDir, installOptDir, { recursive: true, verbatimSymlinks: true });
+      await fs.symlink(`/opt/${appSlug}/${execName}`, path.join(debStage, 'usr', 'bin', appSlug));
+      await fs.copyFile(
+        path.join(prepared.generated, 'icon.png'),
+        path.join(debStage, 'usr', 'share', 'icons', 'hicolor', '512x512', 'apps', `${appSlug}.png`)
+      );
+      const desktopLines = [
+        '[Desktop Entry]',
+        'Type=Application',
+        `Name=${prepared.name}`,
+        `Exec=/usr/bin/${appSlug} %U`,
+        `Icon=${appSlug}`,
+        'Categories=Utility;',
+        'Terminal=false',
+      ];
+      if (prepared.protocol) desktopLines.push(`MimeType=x-scheme-handler/${prepared.protocol};`);
+      await fs.writeFile(
+        path.join(debStage, 'usr', 'share', 'applications', `${appSlug}.desktop`),
+        desktopLines.join('\n') + '\n'
+      );
+      const control = [
+        `Package: ${appSlug}`,
+        `Version: ${prepared.version}`,
+        `Section: utils`,
+        `Priority: optional`,
+        `Architecture: ${debArch}`,
+        `Maintainer: ${prepared.name} <noreply@localhost>`,
+        `Description: ${prepared.name} desktop application packaged with Mantis`,
+      ].join('\n') + '\n';
+      await fs.writeFile(path.join(debStage, 'DEBIAN', 'control'), control);
+      console.log(`Mantis: creating Linux .deb package (${path.basename(debOut)})`);
+      await run('dpkg-deb', ['--build', debStage, debOut], targetPlatformOut);
+    } finally {
+      await fs.rm(debStage, { recursive: true, force: true });
+    }
+  }
+
+  const tarOut = path.join(targetPlatformOut, `${baseName}-linux-${targetArch}.tar.gz`);
+  console.log(`Mantis: creating Linux tar.gz archive (${path.basename(tarOut)})`);
+  await run('tar', ['-czf', tarOut, '-C', targetPlatformOut, appDir], targetPlatformOut);
+  return debOut || tarOut;
+}
+
+async function createInstaller(targetPlatformOut, prepared, targetPlatform = process.platform, targetArch = process.arch) {
+  const baseName = `${slug(prepared.name)}-${prepared.version}`;
+  if (targetPlatform === 'darwin') {
+    if (process.platform !== 'darwin') {
+      console.warn('Mantis: skipping .dmg creation (hdiutil requires macOS host)');
+      return null;
+    }
     const entries = await fs.readdir(targetPlatformOut);
     const appBundle = entries.find((e) => e.endsWith('.app'));
     if (!appBundle) return null;
@@ -634,26 +1373,68 @@ async function createInstaller(targetPlatformOut, prepared) {
       await fs.rm(dmgStage, { recursive: true, force: true });
     }
   }
-  if (process.platform === 'win32') {
-    const entries = await fs.readdir(targetPlatformOut);
-    const appDir = entries[0];
-    if (!appDir) return null;
-    const zipOut = path.join(targetPlatformOut, `${baseName}-win32-${process.arch}.zip`);
-    console.log(`Mantis: creating Windows ZIP archive (${path.basename(zipOut)})`);
-    await run('powershell', ['-NoProfile', '-Command', `Compress-Archive -Path '${path.join(targetPlatformOut, appDir)}' -DestinationPath '${zipOut}' -Force`], targetPlatformOut);
-    return zipOut;
+  if (targetPlatform === 'win32') {
+    if (process.platform !== 'win32') {
+      console.warn('Mantis: skipping Windows installer creation (requires Windows host)');
+      return null;
+    }
+    return createWindowsInstaller(targetPlatformOut, prepared, targetArch);
   }
-  const entries = await fs.readdir(targetPlatformOut);
-  const appDir = entries[0];
-  if (!appDir) return null;
-  const tarOut = path.join(targetPlatformOut, `${baseName}-linux-${process.arch}.tar.gz`);
-  console.log(`Mantis: creating Linux tar.gz archive (${path.basename(tarOut)})`);
-  await run('tar', ['-czf', tarOut, '-C', targetPlatformOut, appDir], targetPlatformOut);
-  return tarOut;
+  if (process.platform === 'win32') {
+    console.warn('Mantis: skipping Linux package creation (requires macOS/Linux host)');
+    return null;
+  }
+  return createLinuxInstallers(targetPlatformOut, prepared, targetArch);
+}
+
+function configurePackSigning(packOptions, prepared, targetPlatform) {
+  const signing = prepared.signing;
+  if (targetPlatform === 'darwin' && process.platform === 'darwin') {
+    const identity = signing?.identity || process.env.MANTIS_MAC_IDENTITY || process.env.CSC_NAME;
+    const shouldSign = Boolean(signing?.enabled || identity);
+    if (shouldSign) {
+      packOptions.osxSign = {
+        ...(identity ? { identity } : {}),
+        ...(signing?.entitlements
+          ? {
+              optionsForFile: () => ({
+                entitlements: path.join(prepared.project, signing.entitlements),
+                hardenedRuntime: signing.hardenedRuntime !== false,
+              }),
+            }
+          : {}),
+      };
+      if (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APPLE_TEAM_ID) {
+        packOptions.osxNotarize = {
+          appleId: process.env.APPLE_ID,
+          appleIdPassword: process.env.APPLE_APP_SPECIFIC_PASSWORD,
+          teamId: process.env.APPLE_TEAM_ID,
+        };
+      } else if (process.env.APPLE_API_KEY && process.env.APPLE_API_KEY_ID && process.env.APPLE_API_ISSUER) {
+        packOptions.osxNotarize = {
+          appleApiKey: process.env.APPLE_API_KEY,
+          appleApiKeyId: process.env.APPLE_API_KEY_ID,
+          appleApiIssuer: process.env.APPLE_API_ISSUER,
+        };
+      }
+    }
+  } else if (targetPlatform === 'win32' && process.platform === 'win32') {
+    const certFile = process.env.MANTIS_WIN_CERT_FILE || process.env.CSC_LINK;
+    const certPass = process.env.MANTIS_WIN_CERT_PASSWORD || process.env.CSC_KEY_PASSWORD;
+    if (certFile) {
+      packOptions.windowsSign = {
+        certificateFile: certFile,
+        ...(certPass ? { certificatePassword: certPass } : {}),
+      };
+    } else if (signing?.enabled) {
+      packOptions.windowsSign = true;
+    }
+  }
 }
 
 async function build(projectInput, outOrOptions) {
   const options = typeof outOrOptions === 'string' ? { out: outOrOptions } : (outOrOptions || {});
+  const { platform: targetPlatform, arch: targetArch } = validateBuildTarget(options.platform, options.arch);
   const project = path.resolve(projectInput);
   const generated = path.join(project, '.mantis', 'generated');
   const out = path.resolve(options.out || path.join(project, 'mantis-dist'));
@@ -665,34 +1446,50 @@ async function build(projectInput, outOrOptions) {
     throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
   }
   const prepared = await prepare(project);
+  if (prepared.backend && (targetPlatform !== process.platform || (targetArch !== process.arch && targetArch !== 'universal'))) {
+    const nativePkgs = await findNativeAddonPackages(path.join(project, 'node_modules'));
+    if (nativePkgs.size) {
+      console.warn(
+        `Mantis: warning — cross-building (${targetPlatform}/${targetArch}) with native addons (${[...nativePkgs].join(', ')}) compiled on ${process.platform}/${process.arch}`
+      );
+    }
+  }
   const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-pack-'));
   try {
-    console.log(`Mantis: packaging ${process.platform} Chromium desktop app`);
+    console.log(`Mantis: packaging ${targetPlatform}/${targetArch} Chromium desktop app`);
     const packOptions = {
       dir: prepared.generated,
       out: staging,
       name: prepared.name,
       appVersion: prepared.version,
       appBundleId: prepared.identifier,
-      platform: process.platform,
-      arch: process.arch,
+      electronVersion: require('electron/package.json').version,
+      platform: targetPlatform,
+      arch: targetArch,
       icon: path.join(prepared.generated, 'icon'),
       overwrite: true,
       quiet: true,
-      asar: !prepared.backend,
+      asar: prepared.backend ? { unpackDir: 'backend' } : true,
+      afterExtract: [async (extractOpts) => {
+        await pruneElectronLocales(extractOpts, prepared.locales);
+      }],
     };
+    configurePackSigning(packOptions, prepared, targetPlatform);
     if (prepared.protocol) {
       packOptions.protocols = [{ name: `${prepared.name} URL`, schemes: [prepared.protocol] }];
+    }
+    if (prepared.updater) {
+      packOptions.extraResource = [path.join(prepared.generated, 'app-update.yml')];
     }
     const appPaths = await packager(packOptions);
     if (!appPaths.length) throw new Error('Packaging finished without an app bundle');
 
-    const platformDir = platformFolder();
+    const platformDir = platformFolder(targetPlatform);
     await fs.rm(out, { recursive: true, force: true });
     const targetPlatformOut = path.join(out, platformDir);
     await fs.mkdir(targetPlatformOut, { recursive: true });
     for (const builtPath of appPaths) {
-      if (process.platform === 'darwin') {
+      if (targetPlatform === 'darwin') {
         const entries = await fs.readdir(builtPath);
         const appBundle = entries.find((entry) => entry.endsWith('.app'));
         if (!appBundle) throw new Error(`Expected .app bundle in ${builtPath}`);
@@ -702,7 +1499,7 @@ async function build(projectInput, outOrOptions) {
       }
     }
     if (options.installer || prepared.config.installer) {
-      await createInstaller(targetPlatformOut, prepared);
+      await createInstaller(targetPlatformOut, prepared, targetPlatform, targetArch);
     }
     await fs.writeFile(path.join(out, '.mantis-output'), 'Generated by Mantis.\n');
     console.log(`Mantis: desktop app ready in ${out}`);
@@ -722,7 +1519,13 @@ async function findPackagedExecutable(project, out) {
     const exe = path.join(platformDir, appName, 'Contents', 'MacOS', base);
     return (await exists(exe)) ? exe : null;
   }
-  const appDir = entries.find((entry) => !entry.endsWith('.zip') && !entry.endsWith('.tar.gz') && !entry.endsWith('.deb'));
+  const appDir = entries.find((entry) => (
+    !entry.endsWith('.zip') &&
+    !entry.endsWith('.tar.gz') &&
+    !entry.endsWith('.deb') &&
+    !entry.endsWith('.exe') &&
+    !entry.endsWith('.dmg')
+  ));
   if (!appDir) return null;
   const dirPath = path.join(platformDir, appDir);
   const files = await fs.readdir(dirPath);
@@ -777,8 +1580,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: npx github:loftytechlabs-dev/mantis doctor
       - run: npx github:loftytechlabs-dev/mantis build --installer
-      # Optional: configure CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID secrets for code signing
+        env:
+          CSC_LINK: \${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: \${{ secrets.CSC_KEY_PASSWORD }}
+          MANTIS_MAC_IDENTITY: \${{ secrets.MANTIS_MAC_IDENTITY }}
+          APPLE_ID: \${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: \${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: \${{ secrets.APPLE_TEAM_ID }}
       - uses: actions/upload-artifact@v4
         with:
           name: mantis-app-\${{ matrix.os }}
@@ -789,4 +1599,256 @@ jobs:
   return workflowFile;
 }
 
-module.exports = { prepare, build, dev, preview, setup, initCi, findPackagedExecutable };
+async function init(projectInput, options = {}) {
+  const project = path.resolve(projectInput);
+  const stat = await fs.stat(project).catch(() => null);
+  if (!stat?.isDirectory()) throw new Error(`Project directory does not exist: ${project}`);
+  const configPath = path.join(project, 'mantis.config.json');
+  if (!options.force && (await exists(configPath))) {
+    throw new Error(`mantis.config.json already exists at ${configPath} (pass --force to overwrite)`);
+  }
+
+  const pkg = await readJson(path.join(project, 'package.json'));
+  const name = safeName(pkg.productName || pkg.name || path.basename(project));
+  const version = typeof pkg.version === 'string' && /^\d+\.\d+\.\d+/.test(pkg.version) ? pkg.version : '0.1.0';
+  const appSegment = slug(name).replace(/-/g, '').replace(/^[^a-zA-Z]+/, '') || 'app';
+  const identifier = `app.mantis.${appSegment}`;
+
+  const config = {
+    name,
+    version,
+    identifier,
+  };
+
+  for (const candidate of ['assets/icon.svg', 'assets/icon.png', 'icon.svg', 'icon.png', 'public/favicon.svg']) {
+    if (await exists(path.join(project, candidate))) {
+      config.icon = candidate;
+      break;
+    }
+  }
+
+  const backend = await detectBackend(project, {}, pkg).catch(() => null);
+  if (backend) {
+    config.backend = {
+      entry: backend.entry,
+      assets: backend.assets.filter((a) => existsSyncSafe(path.join(project, a))),
+      ...(backend.format === 'esm' ? { format: 'esm' } : {}),
+    };
+    if (!config.backend.assets.length) delete config.backend.assets;
+  } else {
+    for (const candidate of ['dist', 'build', 'out']) {
+      if (await exists(path.join(project, candidate, 'index.html'))) {
+        config.frontendDist = candidate;
+        break;
+      }
+    }
+  }
+
+  config.window = {
+    title: name,
+    width: 1200,
+    height: 800,
+  };
+
+  await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n');
+  console.log(`Mantis: created ${configPath}`);
+
+  let typesPath = null;
+  const hasTs = Boolean(
+    (await exists(path.join(project, 'tsconfig.json'))) ||
+    pkg.dependencies?.typescript ||
+    pkg.devDependencies?.typescript
+  );
+  if (hasTs) {
+    const destDir = (await exists(path.join(project, 'src'))) ? path.join(project, 'src') : project;
+    typesPath = path.join(destDir, 'mantis-env.d.ts');
+    if (options.force || !(await exists(typesPath))) {
+      await fs.copyFile(path.join(__dirname, '..', 'types', 'mantis.d.ts'), typesPath);
+      console.log(`Mantis: created TypeScript definitions at ${typesPath}`);
+    }
+  }
+
+  return { configPath, config, typesPath };
+}
+
+function existsSyncSafe(file) {
+  try {
+    accessSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function compareNodeVersion(current, required) {
+  const c = current.split('.').map(Number);
+  const r = required.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((c[i] || 0) > (r[i] || 0)) return 1;
+    if ((c[i] || 0) < (r[i] || 0)) return -1;
+  }
+  return 0;
+}
+
+async function doctor(projectInput = '.') {
+  const project = path.resolve(projectInput);
+  const checks = [];
+  const add = (name, status, message) => checks.push({ name, status, message });
+
+  if (compareNodeVersion(process.versions.node, '22.12.0') >= 0) {
+    add('node', 'pass', `Node.js v${process.versions.node} (>= 22.12.0)`);
+  } else {
+    add('node', 'fail', `Node.js v${process.versions.node} is below required >= 22.12.0`);
+  }
+
+  try {
+    const electronBin = getElectronBinary();
+    if (await exists(electronBin)) {
+      const electronVersion = require('electron/package.json').version;
+      add('runtime', 'pass', `Electron ${electronVersion} ready at ${electronBin}`);
+    } else {
+      add('runtime', 'fail', `Electron binary missing at ${electronBin}`);
+    }
+  } catch (err) {
+    add('runtime', 'fail', err.message);
+  }
+
+  const stat = await fs.stat(project).catch(() => null);
+  if (!stat?.isDirectory()) {
+    add('project', 'fail', `Project directory does not exist: ${project}`);
+    return { ok: false, checks };
+  }
+
+  let config = {};
+  const configFile = path.join(project, 'mantis.config.json');
+  const pkg = await readJson(path.join(project, 'package.json')).catch((err) => {
+    add('packageJson', 'fail', `Invalid package.json: ${err.message}`);
+    return {};
+  });
+  const name = safeName(pkg.productName || pkg.name || path.basename(project));
+
+  if (await exists(configFile)) {
+    try {
+      config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+      if (config.version && !/^\d+\.\d+\.\d+/.test(config.version)) throw new Error('App version must start with major.minor.patch');
+      if (config.identifier && !/^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/.test(config.identifier)) throw new Error('Invalid app identifier');
+      validateWindowConfig(config.window, name);
+      validateSplashConfig(config.splash);
+      validateAllowedOrigins(config.allowedOrigins);
+      validateTrayConfig(config.tray, name);
+      validateProtocol(config.protocol);
+      validateUpdaterConfig(config.updater);
+      validateLocalesConfig(config.locales);
+      validateSigningConfig(config.signing);
+      validatePermissionsConfig(config.permissions);
+      validateElectronConfig(config.electron);
+      if (config.allowPopups !== undefined && typeof config.allowPopups !== 'boolean') {
+        throw new Error('allowPopups must be a boolean');
+      }
+      validateBackendConfig(config);
+      add('config', 'pass', 'mantis.config.json is valid');
+    } catch (err) {
+      add('config', 'fail', `mantis.config.json error: ${err.message}`);
+    }
+  } else {
+    add('config', 'pass', 'No mantis.config.json (using zero-config defaults)');
+  }
+
+  for (const [label, iconRel] of [['icon', config.icon], ['tray.icon', config.tray?.icon]]) {
+    if (!iconRel) continue;
+    try {
+      await renderPngBuffer(project, iconRel, label);
+      add(label, 'pass', `${label} (${iconRel}) rendered cleanly`);
+    } catch (err) {
+      add(label, 'fail', `${label} (${iconRel}) invalid: ${err.message}`);
+    }
+  }
+
+  try {
+    const backend = await detectBackend(project, config, pkg);
+    if (backend) {
+      add('appEntry', 'pass', `Backend entry detected: ${backend.entry} (${backend.format})`);
+    } else {
+      try {
+        const frontend = await findFrontend(project, config);
+        add('appEntry', 'pass', `Frontend entry found: ${path.join(frontend.directory, 'index.html')}`);
+      } catch (err) {
+        if (pkg.scripts?.build || pkg.scripts?.dev) {
+          add('appEntry', 'warn', `No built index.html yet (${err.message}); run build or mantis dev`);
+        } else {
+          add('appEntry', 'fail', err.message);
+        }
+      }
+    }
+  } catch (err) {
+    add('appEntry', 'fail', err.message);
+  }
+
+  const nativePkgs = await findNativeAddonPackages(path.join(project, 'node_modules'));
+  if (nativePkgs.size) {
+    add('nativeAddons', 'warn', `Native .node addons detected (${[...nativePkgs].join(', ')}); verify ABI compatibility on target OS/arch`);
+  } else {
+    add('nativeAddons', 'pass', 'No native .node addons detected');
+  }
+
+  if (process.env.CSC_LINK || process.env.APPLE_ID) {
+    add('signing', 'pass', 'Code signing environment variables detected');
+  } else {
+    add('signing', 'warn', 'No code signing credentials set (CSC_LINK / APPLE_ID); builds will be unsigned');
+  }
+
+  for (const c of checks) {
+    const tag = c.status === 'pass' ? 'PASS' : c.status === 'warn' ? 'WARN' : 'FAIL';
+    console.log(`[${tag}] ${c.name}: ${c.message}`);
+  }
+  return { ok: checks.every((c) => c.status !== 'fail'), checks };
+}
+
+async function eject(projectInput, options = {}) {
+  const project = path.resolve(projectInput);
+  const out = path.resolve(options.out || path.join(project, 'mantis-ejected'));
+  if (out === project || project.startsWith(out + path.sep)) {
+    throw new Error('Eject output directory cannot contain the project');
+  }
+  if ((await exists(out)) && !options.force && !(await exists(path.join(out, '.mantis-ejected')))) {
+    throw new Error(`Eject directory already exists: ${out} (pass --force to overwrite)`);
+  }
+  const prepared = await prepare(project);
+  await fs.rm(out, { recursive: true, force: true });
+  await fs.cp(prepared.generated, out, { recursive: true, verbatimSymlinks: true });
+
+  const electronVersion = require('electron/package.json').version;
+  const ejectedPkg = {
+    name: slug(prepared.name),
+    version: prepared.version,
+    main: 'main.js',
+    private: true,
+    scripts: {
+      start: 'electron .',
+    },
+    devDependencies: {
+      electron: `^${electronVersion}`,
+    },
+  };
+  await fs.writeFile(path.join(out, 'package.json'), JSON.stringify(ejectedPkg, null, 2) + '\n');
+  await fs.writeFile(path.join(out, '.mantis-ejected'), 'Ejected from Mantis.\n');
+  console.log(`Mantis: ejected standalone Electron project to ${out}`);
+  console.log(`Next steps:\n  cd ${out}\n  npm install\n  npm start`);
+  return out;
+}
+
+module.exports = {
+  prepare,
+  build,
+  dev,
+  mobile,
+  preview,
+  setup,
+  init,
+  doctor,
+  eject,
+  initCi,
+  findPackagedExecutable,
+  getAvailablePort,
+  pruneElectronLocales,
+};

@@ -2,6 +2,7 @@ node_modules/
 dist/
 build/
 mantis-dist/
+mantis-ejected/
 .mantis/
 .DS_Store
 mantis-desktop-*.tgz

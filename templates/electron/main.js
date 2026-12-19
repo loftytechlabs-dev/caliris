@@ -1,14 +1,41 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
-const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  protocol,
+  screen,
+  session,
+  shell,
+  Tray,
+} = require('electron');
 
 const runtime = JSON.parse(fs.readFileSync(path.join(__dirname, 'mantis.runtime.json'), 'utf8'));
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'app',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -39,14 +66,101 @@ const MIME_TYPES = {
   '.pdf': 'application/pdf',
 };
 
+const MAX_BACKEND_LOG_BYTES = 2 * 1024 * 1024;
+const MAX_RECENT_LOG_LINES = 40;
+
 let mainWindow = null;
-let staticServer = null;
+let splashWindow = null;
+let splashTimer = null;
 let backendChild = null;
+let backendHost = null;
+let backendOrigin = null;
+let backendToken = null;
+let backendLogStream = null;
+let backendWatcher = null;
+let isRestartingBackend = false;
 let tray = null;
 let appOrigin = null;
 let isQuitting = false;
 let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
 let latestUpdateInfo = null;
+let autoUpdaterInstance = null;
+let updateDownloaded = false;
+const recentBackendLogs = [];
+const grantedFiles = new Set();
+const grantedDirs = new Set();
+const windowRegistry = new Map();
+const trustedWebContents = new Set();
+let userMainHooks = null;
+
+function windowIdForWebContents(contents) {
+  if (!contents) return null;
+  if (mainWindow && !mainWindow.isDestroyed() && contents.id === mainWindow.webContents.id) return 'main';
+  for (const [id, win] of windowRegistry.entries()) {
+    if (!win.isDestroyed() && win.webContents.id === contents.id) return id;
+  }
+  return null;
+}
+
+function attachWindowGuards(win, { allowPopups = false, allowContextMenu = true } = {}) {
+  if (allowContextMenu) setupContextMenu(win);
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedNavigationOrigin(url)) event.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (allowPopups && isAllowedNavigationOrigin(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          parent: win,
+          width: 520,
+          height: 680,
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            webviewTag: false,
+            allowRunningInsecureContent: false,
+            navigateOnDragDrop: false,
+          },
+        },
+      };
+    }
+    try {
+      const parsed = new URL(url);
+      if (['http:', 'https:'].includes(parsed.protocol) && !isAllowedNavigationOrigin(url)) {
+        shell.openExternal(parsed.toString());
+      }
+    } catch {}
+    return { action: 'deny' };
+  });
+  win.webContents.on('did-create-window', (childWin) => {
+    attachWindowGuards(childWin, { allowPopups: false, allowContextMenu: false });
+  });
+}
+
+function sendToMain(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function isDevMode() {
+  return Boolean(runtime.devMode || process.env.MANTIS_DEV_MODE === '1');
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function extractDeepLinkFromArgv(argv) {
   if (!runtime.protocol || !Array.isArray(argv)) return null;
@@ -91,97 +205,144 @@ if (runtime.protocol) {
   });
 }
 
-function isAllowedOrigin(targetUrl) {
-  if (!targetUrl || targetUrl === 'about:blank') return true;
-  if (targetUrl.startsWith('data:') || targetUrl.startsWith('blob:')) return true;
+function isTrustedAppOrigin(targetUrl) {
+  if (!targetUrl) return false;
   let parsed;
   try { parsed = new URL(targetUrl); } catch { return false; }
+  if (appOrigin === 'app://mantis' && parsed.protocol === 'app:' && parsed.host === 'mantis') return true;
   if (!['http:', 'https:'].includes(parsed.protocol)) return false;
   if (appOrigin && parsed.origin === appOrigin) return true;
+  if (backendOrigin && parsed.origin === backendOrigin) return true;
   if (runtime.devUrl) {
     try {
       if (parsed.origin === new URL(runtime.devUrl).origin) return true;
     } catch {}
   }
+  return false;
+}
+
+function isAllowedNavigationOrigin(targetUrl) {
+  if (isTrustedAppOrigin(targetUrl)) return true;
+  let parsed;
+  try { parsed = new URL(targetUrl); } catch { return false; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return false;
   return Array.isArray(runtime.allowedOrigins) && runtime.allowedOrigins.includes(parsed.origin);
 }
 
-function sendErrorPage(win, message) {
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${runtime.name}</title></head><body style="font:15px/1.6 system-ui;padding:2.5rem;background:#111;color:#eee"><h2>Unable to start ${runtime.name}</h2><p>${message.replace(/[<>&]/g, '')}</p></body></html>`;
+function registerSecurityHandlers() {
+  const allowedPerms = new Set(Array.isArray(runtime.permissions) ? runtime.permissions : []);
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const originUrl = details?.requestingUrl || webContents?.getURL() || '';
+    callback(allowedPerms.has(permission) && isAllowedNavigationOrigin(originUrl));
+  });
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const originUrl = requestingOrigin || webContents?.getURL() || '';
+    return allowedPerms.has(permission) && isAllowedNavigationOrigin(originUrl);
+  });
+  session.defaultSession.setDevicePermissionHandler(() => false);
+}
+
+function sendErrorPage(win, message, details = '') {
+  const safeDetails = details
+    ? `<pre style="margin-top:1.25rem;padding:1rem;background:#1b1b1b;border:1px solid #333;border-radius:8px;overflow:auto;font:12px/1.5 ui-monospace,monospace;color:#f5b7b1;white-space:pre-wrap">${escapeHtml(details)}</pre>`
+    : '';
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(runtime.name)}</title></head><body style="font:15px/1.6 system-ui;padding:2.5rem;background:#111;color:#eee"><h2>Unable to start ${escapeHtml(runtime.name)}</h2><p>${escapeHtml(message)}</p>${safeDetails}</body></html>`;
   win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
-function startStaticServer(rootDir) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer(async (req, res) => {
-      try {
-        const expectedHost = `127.0.0.1:${server.address().port}`;
-        if (req.headers.host !== expectedHost) {
-          res.writeHead(403, { 'Content-Type': 'text/plain' });
-          res.end('Forbidden');
-          return;
-        }
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          res.writeHead(405, { 'Content-Type': 'text/plain' });
-          res.end('Method Not Allowed');
-          return;
-        }
-        const rawPath = (req.url || '/').split('?')[0];
-        const decoded = decodeURIComponent(rawPath);
-        if (decoded.includes('\0') || decoded.includes('\\')) {
-          res.writeHead(400, { 'Content-Type': 'text/plain' });
-          res.end('Bad Request');
-          return;
-        }
-        const rel = decoded.replace(/^\/+/, '');
-        const resolved = path.resolve(rootDir, rel);
-        const rootReal = path.resolve(rootDir);
-        if (resolved !== rootReal && !resolved.startsWith(rootReal + path.sep)) {
-          res.writeHead(403, { 'Content-Type': 'text/plain' });
-          res.end('Forbidden');
-          return;
-        }
-        let target = resolved;
-        const stat = await fsp.stat(target).catch(() => null);
-        if (!rel || stat?.isDirectory()) target = path.join(target, 'index.html');
-        let targetStat = await fsp.stat(target).catch(() => null);
-        if (!targetStat?.isFile() && !path.extname(rel)) {
-          target = path.join(rootDir, 'index.html');
-          targetStat = await fsp.stat(target).catch(() => null);
-        }
-        if (!targetStat?.isFile()) {
-          res.writeHead(404, { 'Content-Type': 'text/plain' });
-          res.end('Not Found');
-          return;
-        }
-        const ext = path.extname(target).toLowerCase();
-        const body = await fsp.readFile(target);
-        res.writeHead(200, {
-          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-          'Content-Length': body.length,
-          'X-Content-Type-Options': 'nosniff',
-        });
-        res.end(req.method === 'HEAD' ? undefined : body);
-      } catch {
-        res.writeHead(500, { 'Content-Type': 'text/plain' });
-        res.end('Internal Error');
+function registerAppProtocol(rootDir) {
+  const rootReal = path.resolve(rootDir);
+  protocol.handle('app', async (request) => {
+    try {
+      const url = new URL(request.url);
+      if (url.hostname !== 'mantis') {
+        return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
       }
-    });
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server));
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { 'Content-Type': 'text/plain' } });
+      }
+      const decoded = decodeURIComponent(url.pathname);
+      if (decoded.includes('\0') || decoded.includes('\\')) {
+        return new Response('Bad Request', { status: 400, headers: { 'Content-Type': 'text/plain' } });
+      }
+      const rel = decoded.replace(/^\/+/, '');
+      const resolved = path.resolve(rootReal, rel);
+      if (resolved !== rootReal && !resolved.startsWith(rootReal + path.sep)) {
+        return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
+      }
+      let target = resolved;
+      const stat = await fsp.stat(target).catch(() => null);
+      if (!rel || stat?.isDirectory()) target = path.join(target, 'index.html');
+      let targetStat = await fsp.stat(target).catch(() => null);
+      if (!targetStat?.isFile() && !path.extname(rel)) {
+        target = path.join(rootReal, 'index.html');
+        targetStat = await fsp.stat(target).catch(() => null);
+      }
+      if (!targetStat?.isFile()) {
+        return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      }
+      const ext = path.extname(target).toLowerCase();
+      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+      const totalSize = targetStat.size;
+      const rangeHeader = request.headers.get('range');
+
+      if (rangeHeader && request.method === 'GET') {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+          if (!Number.isNaN(start) && !Number.isNaN(end) && start >= 0 && start <= end && end < totalSize) {
+            const full = await fsp.readFile(target);
+            const slice = full.subarray(start, end + 1);
+            return new Response(slice, {
+              status: 206,
+              headers: {
+                'Content-Type': contentType,
+                'Content-Length': String(slice.length),
+                'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+                'Accept-Ranges': 'bytes',
+                'X-Content-Type-Options': 'nosniff',
+              },
+            });
+          }
+          return new Response(null, {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${totalSize}` },
+          });
+        }
+      }
+
+      const headers = {
+        'Content-Type': contentType,
+        'Content-Length': String(totalSize),
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers });
+      }
+      const body = await fsp.readFile(target);
+      return new Response(body, { status: 200, headers });
+    } catch {
+      return new Response('Internal Error', { status: 500, headers: { 'Content-Type': 'text/plain' } });
+    }
   });
 }
 
-function getFreePort() {
-  return new Promise((resolve, reject) => {
+function getFreePort(preferredPort = 0) {
+  const tryListen = (port) => new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.unref();
     srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
+    srv.listen(port, '127.0.0.1', () => {
+      const { port: bound } = srv.address();
+      srv.close(() => resolve(bound));
     });
   });
+  if (preferredPort) {
+    return tryListen(preferredPort).catch(() => tryListen(0));
+  }
+  return tryListen(0);
 }
 
 function waitForPort(port, child, timeoutMs = 20000) {
@@ -218,18 +379,309 @@ function waitForPort(port, child, timeoutMs = 20000) {
   });
 }
 
+function resolveBackendDir() {
+  const rawDir = path.join(__dirname, 'backend');
+  const unpackedDir = rawDir.replace(/([\\/])app\.asar([\\/]|$)/, '$1app.asar.unpacked$2');
+  if (unpackedDir !== rawDir && fs.existsSync(unpackedDir)) return unpackedDir;
+  return rawDir;
+}
+
+function getBackendLogPath() {
+  try {
+    return path.join(app.getPath('logs'), 'backend.log');
+  } catch {
+    return path.join(app.getPath('userData'), 'logs', 'backend.log');
+  }
+}
+
+function openBackendLogStream() {
+  if (backendLogStream) return backendLogStream;
+  const logFile = getBackendLogPath();
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  try {
+    const stat = fs.statSync(logFile);
+    if (stat.size >= MAX_BACKEND_LOG_BYTES) {
+      const rotated = `${logFile}.1`;
+      try { fs.rmSync(rotated, { force: true }); } catch {}
+      fs.renameSync(logFile, rotated);
+    }
+  } catch {}
+  backendLogStream = fs.createWriteStream(logFile, { flags: 'a' });
+  return backendLogStream;
+}
+
+function recordBackendOutput(chunk, isErr) {
+  const text = chunk.toString('utf8');
+  if (isDevMode()) {
+    if (isErr) process.stderr.write(text);
+    else process.stdout.write(text);
+  }
+  const stream = openBackendLogStream();
+  stream.write(text);
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    recentBackendLogs.push(line);
+    if (recentBackendLogs.length > MAX_RECENT_LOG_LINES) recentBackendLogs.shift();
+  }
+}
+
+function appendBackendLog(line) {
+  const stamped = `[${new Date().toISOString()}] ${line}\n`;
+  openBackendLogStream().write(stamped);
+  recentBackendLogs.push(line);
+  if (recentBackendLogs.length > MAX_RECENT_LOG_LINES) recentBackendLogs.shift();
+}
+
 function stopBackend() {
-  if (!backendChild) return;
+  if (!backendChild) return Promise.resolve();
   const child = backendChild;
   backendChild = null;
-  if (!child.killed) {
+  return new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resolve();
+    };
+    child.once('exit', done);
     try { child.kill('SIGTERM'); } catch {}
     setTimeout(() => {
-      if (!child.killed) {
+      if (!finished && child.exitCode === null && child.signalCode === null) {
         try { child.kill('SIGKILL'); } catch {}
       }
+      setTimeout(done, 150).unref();
     }, 1500).unref();
+  });
+}
+
+function closeBackendLogStream() {
+  if (!backendLogStream) return;
+  try { backendLogStream.end(); } catch {}
+  backendLogStream = null;
+}
+
+async function startBackend() {
+  const backendDir = resolveBackendDir();
+  const entryFile = path.join(backendDir, runtime.backend.entry);
+  const guardFile = path.join(backendDir, 'mantis-guard.cjs');
+  const devMode = isDevMode();
+  const preferredPort = devMode ? (Number(process.env.MANTIS_BACKEND_PORT) || runtime.backend.port || 0) : 0;
+  const port = await getFreePort(preferredPort);
+  if (preferredPort && port !== preferredPort) {
+    appendBackendLog(`[mantis] Port ${preferredPort} is in use; switched to port ${port}`);
   }
+  const token = crypto.randomBytes(24).toString('hex');
+  const useGuard = !devMode && runtime.backend.auth !== false && fs.existsSync(guardFile);
+  const args = useGuard ? ['-r', guardFile, entryFile] : [entryFile];
+
+  appendBackendLog(`[mantis] Starting backend (${runtime.backend.entry}) on 127.0.0.1:${port}`);
+  const child = spawn(process.execPath, args, {
+    cwd: backendDir,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      MANTIS_AUTH_TOKEN: token,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  backendChild = child;
+  backendHost = `127.0.0.1:${port}`;
+  backendOrigin = `http://${backendHost}`;
+  backendToken = token;
+
+  child.stdout?.on('data', (chunk) => recordBackendOutput(chunk, false));
+  child.stderr?.on('data', (chunk) => recordBackendOutput(chunk, true));
+
+  try {
+    await waitForPort(port, child);
+  } catch (err) {
+    if (backendChild === child) {
+      await stopBackend();
+    }
+    const tail = recentBackendLogs.slice(-15).join('\n');
+    const enriched = new Error(err.message);
+    enriched.details = tail;
+    throw enriched;
+  }
+
+  child.on('exit', (code, signal) => {
+    if (backendChild !== child) return;
+    backendChild = null;
+    if (isQuitting || isRestartingBackend) return;
+    appendBackendLog(`[mantis] Backend exited unexpectedly (code=${code}, signal=${signal})`);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const tail = recentBackendLogs.slice(-15).join('\n');
+      const logHint = `\n\nLog file: ${getBackendLogPath()}`;
+      sendErrorPage(
+        mainWindow,
+        `Backend server exited unexpectedly (code ${code ?? signal}).`,
+        (tail || 'No backend output recorded.') + logHint
+      );
+    }
+  });
+
+  return backendOrigin;
+}
+
+function setupBackendDevWatcher(backendDir) {
+  if (!isDevMode() || !runtime.backend || backendWatcher) return;
+  const reloadMarker = path.join(backendDir, '.mantis-reload');
+  let timer = null;
+  let lastToken = '';
+  const handleChange = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      let info = { type: 'server', ts: String(Date.now()) };
+      try {
+        const raw = await fsp.readFile(reloadMarker, 'utf8');
+        info = JSON.parse(raw);
+      } catch {}
+      const token = `${info.type}:${info.ts}`;
+      if (token === lastToken) return;
+      lastToken = token;
+      if (info.type === 'asset') {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reloadIgnoringCache();
+        }
+        return;
+      }
+      isRestartingBackend = true;
+      try {
+        await stopBackend();
+        const origin = await startBackend();
+        if (!runtime.devUrl) appOrigin = origin;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (runtime.devUrl) mainWindow.webContents.reloadIgnoringCache();
+          else await mainWindow.loadURL(`${origin}/`);
+        }
+      } catch (err) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          sendErrorPage(mainWindow, err.message, err.details || '');
+        }
+      } finally {
+        isRestartingBackend = false;
+      }
+    }, 120);
+  };
+  try {
+    backendWatcher = fs.watch(backendDir, (_event, filename) => {
+      if (!filename || filename === '.mantis-reload') handleChange();
+    });
+  } catch {}
+}
+
+function windowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function isBoundsVisibleOnDisplay(bounds) {
+  if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number') return false;
+  const displays = screen.getAllDisplays();
+  return displays.some((display) => {
+    const wa = display.workArea;
+    const overlapX = Math.max(0, Math.min(bounds.x + bounds.width, wa.x + wa.width) - Math.max(bounds.x, wa.x));
+    const overlapY = Math.max(0, Math.min(bounds.y + bounds.height, wa.y + wa.height) - Math.max(bounds.y, wa.y));
+    return overlapX >= 100 && overlapY >= 100;
+  });
+}
+
+function loadWindowState(winCfg) {
+  const defaults = {
+    width: winCfg.width || 1000,
+    height: winCfg.height || 700,
+    isMaximized: false,
+  };
+  if (winCfg.rememberState === false) return defaults;
+  try {
+    const saved = JSON.parse(fs.readFileSync(windowStatePath(), 'utf8'));
+    if (!saved || typeof saved !== 'object') return defaults;
+    const resizable = winCfg.resizable !== false;
+    let width = resizable && Number.isInteger(saved.width) && saved.width > 0 ? saved.width : defaults.width;
+    let height = resizable && Number.isInteger(saved.height) && saved.height > 0 ? saved.height : defaults.height;
+    if (winCfg.minWidth) width = Math.max(width, winCfg.minWidth);
+    if (winCfg.minHeight) height = Math.max(height, winCfg.minHeight);
+    if (winCfg.maxWidth) width = Math.min(width, winCfg.maxWidth);
+    if (winCfg.maxHeight) height = Math.min(height, winCfg.maxHeight);
+    const result = {
+      width,
+      height,
+      isMaximized: resizable && Boolean(saved.isMaximized),
+    };
+    if (Number.isInteger(saved.x) && Number.isInteger(saved.y) && isBoundsVisibleOnDisplay({ x: saved.x, y: saved.y, width, height })) {
+      result.x = saved.x;
+      result.y = saved.y;
+    }
+    return result;
+  } catch {
+    return defaults;
+  }
+}
+
+function persistWindowState(win, normalBounds, winCfg) {
+  if (winCfg.rememberState === false || !win || win.isDestroyed()) return;
+  try {
+    const bounds = !win.isMaximized() && !win.isMinimized() && !win.isFullScreen() ? win.getBounds() : normalBounds;
+    if (!bounds) return;
+    const state = {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      isMaximized: win.isMaximized(),
+    };
+    const file = windowStatePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, file);
+  } catch {}
+}
+
+function setupContextMenu(win) {
+  win.webContents.on('context-menu', (_event, params) => {
+    const template = [];
+    if (params.isEditable) {
+      template.push(
+        { role: 'undo', enabled: params.editFlags.canUndo },
+        { role: 'redo', enabled: params.editFlags.canRedo },
+        { type: 'separator' },
+        { role: 'cut', enabled: params.editFlags.canCut },
+        { role: 'copy', enabled: params.editFlags.canCopy },
+        { role: 'paste', enabled: params.editFlags.canPaste },
+        { role: 'selectAll', enabled: params.editFlags.canSelectAll }
+      );
+    } else if (params.selectionText) {
+      template.push({ role: 'copy' });
+    }
+    if (params.linkURL) {
+      try {
+        const parsed = new URL(params.linkURL);
+        if (['http:', 'https:'].includes(parsed.protocol)) {
+          if (template.length) template.push({ type: 'separator' });
+          template.push({
+            label: 'Open Link in Browser',
+            click: () => shell.openExternal(parsed.toString()),
+          });
+        }
+      } catch {}
+    }
+    if (isDevMode() || process.env.MANTIS_OPEN_DEVTOOLS === '1') {
+      if (template.length) template.push({ type: 'separator' });
+      template.push({
+        label: 'Inspect Element',
+        click: () => win.webContents.inspectElement(params.x, params.y),
+      });
+    }
+    if (template.length) {
+      Menu.buildFromTemplate(template).popup({ window: win });
+    }
+  });
 }
 
 function storeFilePath() {
@@ -264,10 +716,76 @@ function compareSemver(a, b) {
   return 0;
 }
 
-async function checkForUpdates() {
+function getAutoUpdater() {
+  if (autoUpdaterInstance !== null) return autoUpdaterInstance || null;
   if (!runtime.updater) {
-    return { configured: false, available: false, currentVersion: runtime.version };
+    autoUpdaterInstance = false;
+    return null;
   }
+  const bundledUpdater = path.join(__dirname, 'electron-updater.cjs');
+  if (!fs.existsSync(bundledUpdater)) {
+    autoUpdaterInstance = false;
+    return null;
+  }
+  try {
+    const { autoUpdater } = require(bundledUpdater);
+    autoUpdater.autoDownload = runtime.updater.autoDownload !== false;
+    autoUpdater.autoInstallOnAppQuit = runtime.updater.autoInstallOnAppQuit !== false;
+    const resConfig = path.join(process.resourcesPath || '', 'app-update.yml');
+    const localConfig = path.join(__dirname, 'app-update.yml');
+    if (fs.existsSync(resConfig)) autoUpdater.updateConfigPath = resConfig;
+    else if (fs.existsSync(localConfig)) autoUpdater.updateConfigPath = localConfig;
+
+    autoUpdater.on('update-available', (info) => {
+      updateDownloaded = false;
+      latestUpdateInfo = {
+        configured: true,
+        available: true,
+        inAppSupported: true,
+        currentVersion: runtime.version,
+        latestVersion: info.version,
+        releaseUrl: runtime.updater.github
+          ? `https://github.com/${runtime.updater.github}/releases/tag/v${info.version}`
+          : runtime.updater.url,
+        notes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
+      };
+      sendToMain('mantis:update-available', latestUpdateInfo);
+    });
+    autoUpdater.on('update-not-available', (info) => {
+      sendToMain('mantis:updater:not-available', {
+        configured: true,
+        available: false,
+        currentVersion: runtime.version,
+        latestVersion: info?.version || runtime.version,
+      });
+    });
+    autoUpdater.on('download-progress', (progress) => {
+      sendToMain('mantis:updater:progress', {
+        percent: progress.percent,
+        bytesPerSecond: progress.bytesPerSecond,
+        transferred: progress.transferred,
+        total: progress.total,
+      });
+    });
+    autoUpdater.on('update-downloaded', (info) => {
+      updateDownloaded = true;
+      sendToMain('mantis:updater:downloaded', {
+        version: info.version,
+        notes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
+      });
+    });
+    autoUpdater.on('error', (err) => {
+      sendToMain('mantis:updater:error', { message: err?.message || String(err) });
+    });
+    autoUpdaterInstance = autoUpdater;
+    return autoUpdater;
+  } catch {
+    autoUpdaterInstance = false;
+    return null;
+  }
+}
+
+async function checkForUpdatesViaApi() {
   const url = runtime.updater.github
     ? `https://api.github.com/repos/${runtime.updater.github}/releases/latest`
     : runtime.updater.url;
@@ -281,15 +799,50 @@ async function checkForUpdates() {
   latestUpdateInfo = {
     configured: true,
     available,
+    inAppSupported: false,
     currentVersion: runtime.version,
     latestVersion: latestVersion || runtime.version,
     releaseUrl: data.html_url || data.url || null,
     notes: data.body || data.notes || '',
   };
-  if (available && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('mantis:update-available', latestUpdateInfo);
+  if (available) {
+    sendToMain('mantis:update-available', latestUpdateInfo);
+  } else {
+    sendToMain('mantis:updater:not-available', latestUpdateInfo);
   }
   return latestUpdateInfo;
+}
+
+async function checkForUpdates() {
+  if (!runtime.updater) {
+    return { configured: false, available: false, currentVersion: runtime.version };
+  }
+  const updater = getAutoUpdater();
+  if (updater && (app.isPackaged || process.env.MANTIS_FORCE_IN_APP_UPDATER === '1')) {
+    if (!app.isPackaged) updater.forceDevUpdateConfig = true;
+    try {
+      const res = await updater.checkForUpdates();
+      if (res?.updateInfo) {
+        const latestVersion = String(res.updateInfo.version || runtime.version);
+        const available = compareSemver(latestVersion, runtime.version) > 0;
+        latestUpdateInfo = {
+          configured: true,
+          available,
+          inAppSupported: true,
+          currentVersion: runtime.version,
+          latestVersion,
+          releaseUrl: runtime.updater.github
+            ? `https://github.com/${runtime.updater.github}/releases/tag/v${latestVersion}`
+            : runtime.updater.url,
+          notes: typeof res.updateInfo.releaseNotes === 'string' ? res.updateInfo.releaseNotes : '',
+        };
+        return latestUpdateInfo;
+      }
+    } catch {
+      // Fall back to release API check if release metadata YAML is absent
+    }
+  }
+  return checkForUpdatesViaApi();
 }
 
 function setupDefaultMenu() {
@@ -299,11 +852,11 @@ function setupDefaultMenu() {
       { role: 'editMenu' },
       { role: 'windowMenu' },
     ];
-    if (runtime.devMode || process.env.MANTIS_DEV_MODE === '1') {
+    if (isDevMode()) {
       template.splice(2, 0, { role: 'viewMenu' });
     }
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
-  } else if (!runtime.devMode && process.env.MANTIS_DEV_MODE !== '1') {
+  } else if (!isDevMode()) {
     Menu.setApplicationMenu(null);
   }
 }
@@ -318,27 +871,122 @@ function setupTray() {
   }
   tray = new Tray(img);
   tray.setToolTip(runtime.tray.tooltip || runtime.name);
+  const showWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  };
+  const hideWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.hide();
+  };
   const toggleWindow = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isVisible()) {
-      mainWindow.hide();
-    } else {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    if (mainWindow.isVisible()) hideWindow();
+    else showWindow();
   };
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: `Show / Hide ${runtime.name}`, click: toggleWindow },
-    { type: 'separator' },
-    { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
-  ]));
-  tray.on('click', toggleWindow);
+  const buildTrayMenu = () => {
+    if (!Array.isArray(runtime.tray.menu) || !runtime.tray.menu.length) {
+      return [
+        { label: `Show / Hide ${runtime.name}`, click: toggleWindow },
+        { type: 'separator' },
+        { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
+      ];
+    }
+    return runtime.tray.menu.map((item) => {
+      if (item.type === 'separator') return { type: 'separator' };
+      const entry = {
+        label: item.label,
+        ...(item.accelerator ? { accelerator: item.accelerator } : {}),
+      };
+      if (item.action === 'toggle') entry.click = toggleWindow;
+      else if (item.action === 'show') entry.click = showWindow;
+      else if (item.action === 'hide') entry.click = hideWindow;
+      else if (item.action === 'quit') entry.click = () => { isQuitting = true; app.quit(); };
+      else {
+        entry.click = () => sendToMain('mantis:tray:menu-click', {
+          id: item.id || item.label,
+          label: item.label,
+        });
+      }
+      return entry;
+    });
+  };
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu()));
+  tray.on('click', () => {
+    sendToMain('mantis:tray:click', {});
+    toggleWindow();
+  });
+}
+
+function userDataFilesRoot() {
+  return path.join(app.getPath('userData'), 'files');
+}
+
+function realpathWithNearestAncestor(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const missing = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missing.length ? path.join(real, ...missing.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function grantDialogPath(targetPath, isDir) {
+  if (typeof targetPath !== 'string' || !targetPath) return;
+  try {
+    const real = realpathWithNearestAncestor(targetPath);
+    if (isDir) grantedDirs.add(real);
+    else grantedFiles.add(real);
+  } catch {}
+}
+
+function isInsideDir(target, dir) {
+  return target === dir || target.startsWith(dir + path.sep);
+}
+
+function resolveAuthorizedFsPath(inputPath, options = {}) {
+  if (typeof inputPath !== 'string') throw new Error('File path must be a string');
+  if (inputPath.includes('\0')) throw new Error('Invalid file path');
+  const allowRootDir = Boolean(options.allowRootDir);
+  if (!inputPath && !allowRootDir) throw new Error('File path cannot be empty');
+
+  if (path.isAbsolute(inputPath) || /^[a-zA-Z]:[\\/]/.test(inputPath)) {
+    const realTarget = realpathWithNearestAncestor(inputPath);
+    if (grantedFiles.has(realTarget)) return realTarget;
+    for (const dir of grantedDirs) {
+      if (isInsideDir(realTarget, dir)) return realTarget;
+    }
+    throw new Error('Access denied: path has not been granted via file dialog or app storage');
+  }
+
+  const segments = inputPath.split(/[\\/]/);
+  if (segments.includes('..')) throw new Error('Path traversal ("..") is not allowed');
+  const root = userDataFilesRoot();
+  fs.mkdirSync(root, { recursive: true });
+  const realRoot = fs.realpathSync(root);
+  const candidate = inputPath ? path.resolve(realRoot, inputPath) : realRoot;
+  if (!isInsideDir(candidate, realRoot)) throw new Error('Path must stay inside app storage');
+  const realTarget = realpathWithNearestAncestor(candidate);
+  if (!isInsideDir(realTarget, realRoot)) throw new Error('Symlinks cannot escape app storage');
+  if (!allowRootDir && realTarget === realRoot) throw new Error('Cannot operate directly on storage root');
+  return realTarget;
 }
 
 function registerIpc() {
   const assertTrusted = (event) => {
     const frameUrl = event.senderFrame?.url || '';
-    if (!isAllowedOrigin(frameUrl)) {
+    if (!trustedWebContents.has(event.sender.id) || !isTrustedAppOrigin(frameUrl)) {
       throw new Error(`Blocked Mantis IPC from untrusted origin: ${frameUrl}`);
     }
   };
@@ -403,17 +1051,160 @@ function registerIpc() {
     BrowserWindow.fromWebContents(event.sender)?.setFullScreen(Boolean(fullscreen));
   });
 
+  ipcMain.handle('mantis:window:isMaximized', (event) => {
+    assertTrusted(event);
+    return Boolean(BrowserWindow.fromWebContents(event.sender)?.isMaximized());
+  });
+
+  ipcMain.handle('mantis:window:isFocused', (event) => {
+    assertTrusted(event);
+    return Boolean(BrowserWindow.fromWebContents(event.sender)?.isFocused());
+  });
+
+  ipcMain.handle('mantis:window:isFullscreen', (event) => {
+    assertTrusted(event);
+    return Boolean(BrowserWindow.fromWebContents(event.sender)?.isFullScreen());
+  });
+
+  ipcMain.handle('mantis:windows:open', async (event, options = {}) => {
+    assertTrusted(event);
+    const id = typeof options.id === 'string' && options.id.trim() ? options.id.trim() : crypto.randomUUID();
+    if (id === 'main') throw new Error('Window id "main" is reserved');
+    const existing = windowRegistry.get(id);
+    if (existing && !existing.isDestroyed()) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+      return { id, title: existing.getTitle() };
+    }
+
+    let targetUrl;
+    if (typeof options.url === 'string' && options.url) {
+      if (!isAllowedNavigationOrigin(options.url)) {
+        throw new Error(`Blocked window URL outside allowed origins: ${options.url}`);
+      }
+      targetUrl = options.url;
+    } else {
+      const base = appOrigin || 'app://mantis';
+      const rel = typeof options.path === 'string' && options.path ? options.path : '/';
+      const normalized = rel.startsWith('/') ? rel : `/${rel}`;
+      targetUrl = `${base}${normalized}`;
+    }
+
+    const sameApp = isTrustedAppOrigin(targetUrl);
+    const iconPath = path.join(__dirname, 'icon.png');
+    const win = new BrowserWindow({
+      title: typeof options.title === 'string' && options.title ? options.title : runtime.name,
+      width: Number.isInteger(options.width) && options.width > 0 ? options.width : 820,
+      height: Number.isInteger(options.height) && options.height > 0 ? options.height : 600,
+      minWidth: Number.isInteger(options.minWidth) && options.minWidth > 0 ? options.minWidth : 360,
+      minHeight: Number.isInteger(options.minHeight) && options.minHeight > 0 ? options.minHeight : 260,
+      resizable: options.resizable !== false,
+      frame: options.frame !== false,
+      modal: Boolean(options.modal),
+      parent: options.modal || options.parent ? mainWindow : undefined,
+      backgroundColor: typeof options.backgroundColor === 'string' ? options.backgroundColor : runtime.window?.backgroundColor,
+      show: false,
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+      webPreferences: {
+        ...(sameApp ? { preload: path.join(__dirname, 'preload.js') } : {}),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
+      },
+    });
+
+    const wcId = win.webContents.id;
+    windowRegistry.set(id, win);
+    if (sameApp) trustedWebContents.add(wcId);
+    attachWindowGuards(win, { allowPopups: Boolean(runtime.allowPopups), allowContextMenu: true });
+
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) win.show();
+    });
+    win.on('closed', () => {
+      windowRegistry.delete(id);
+      trustedWebContents.delete(wcId);
+    });
+
+    await win.loadURL(targetUrl);
+    userMainHooks?.onWindowCreated?.(win, { id, runtime });
+    return { id, title: win.getTitle() };
+  });
+
+  ipcMain.handle('mantis:windows:list', (event) => {
+    assertTrusted(event);
+    const list = [];
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      list.push({ id: 'main', title: mainWindow.getTitle(), focused: mainWindow.isFocused() });
+    }
+    for (const [id, win] of windowRegistry.entries()) {
+      if (!win.isDestroyed()) {
+        list.push({ id, title: win.getTitle(), focused: win.isFocused() });
+      }
+    }
+    return list;
+  });
+
+  ipcMain.handle('mantis:windows:focus', (event, id) => {
+    assertTrusted(event);
+    const target = id === 'main' ? mainWindow : windowRegistry.get(String(id));
+    if (!target || target.isDestroyed()) return false;
+    if (target.isMinimized()) target.restore();
+    target.show();
+    target.focus();
+    return true;
+  });
+
+  ipcMain.handle('mantis:windows:close', (event, id) => {
+    assertTrusted(event);
+    const target = id === 'main' ? mainWindow : windowRegistry.get(String(id));
+    if (!target || target.isDestroyed()) return false;
+    target.close();
+    return true;
+  });
+
+  ipcMain.handle('mantis:windows:send', (event, targetId, channel, payload) => {
+    assertTrusted(event);
+    const fromId = windowIdForWebContents(event.sender) || 'unknown';
+    const message = { fromId, channel: String(channel), payload };
+    if (targetId === 'all') {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id !== event.sender.id) {
+        mainWindow.webContents.send('mantis:windows:message', message);
+      }
+      for (const win of windowRegistry.values()) {
+        if (!win.isDestroyed() && win.webContents.id !== event.sender.id) {
+          win.webContents.send('mantis:windows:message', message);
+        }
+      }
+      return true;
+    }
+    const target = targetId === 'main' ? mainWindow : windowRegistry.get(String(targetId));
+    if (!target || target.isDestroyed()) return false;
+    target.webContents.send('mantis:windows:message', message);
+    return true;
+  });
+
   ipcMain.handle('mantis:dialog:openFile', async (event, options = {}) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
+    const props = Array.isArray(options.properties)
+      ? options.properties.filter((p) => ['openFile', 'openDirectory', 'multiSelections', 'showHiddenFiles'].includes(p))
+      : ['openFile'];
     const safeOpts = {
       title: typeof options.title === 'string' ? options.title : undefined,
-      properties: Array.isArray(options.properties)
-        ? options.properties.filter((p) => ['openFile', 'openDirectory', 'multiSelections', 'showHiddenFiles'].includes(p))
-        : ['openFile'],
+      properties: props,
       filters: Array.isArray(options.filters) ? options.filters : undefined,
     };
-    return dialog.showOpenDialog(win, safeOpts);
+    const result = await dialog.showOpenDialog(win, safeOpts);
+    if (!result.canceled && Array.isArray(result.filePaths)) {
+      const isDir = props.includes('openDirectory') && !props.includes('openFile');
+      for (const filePath of result.filePaths) grantDialogPath(filePath, isDir);
+    }
+    return result;
   });
 
   ipcMain.handle('mantis:dialog:saveFile', async (event, options = {}) => {
@@ -424,7 +1215,11 @@ function registerIpc() {
       defaultPath: typeof options.defaultPath === 'string' ? path.basename(options.defaultPath) : undefined,
       filters: Array.isArray(options.filters) ? options.filters : undefined,
     };
-    return dialog.showSaveDialog(win, safeOpts);
+    const result = await dialog.showSaveDialog(win, safeOpts);
+    if (!result.canceled && result.filePath) {
+      grantDialogPath(result.filePath, false);
+    }
+    return result;
   });
 
   ipcMain.handle('mantis:dialog:message', async (event, options = {}) => {
@@ -497,9 +1292,138 @@ function registerIpc() {
     return readStore();
   });
 
+  ipcMain.handle('mantis:notifications:isSupported', (event) => {
+    assertTrusted(event);
+    return Notification.isSupported();
+  });
+
+  ipcMain.handle('mantis:notifications:show', (event, options = {}) => {
+    assertTrusted(event);
+    if (!Notification.isSupported()) return { shown: false, id: null };
+    const id = typeof options.id === 'string' && options.id ? options.id : crypto.randomUUID();
+    const iconPath = path.join(__dirname, 'icon.png');
+    const note = new Notification({
+      title: typeof options.title === 'string' && options.title.trim() ? options.title : runtime.name,
+      body: typeof options.body === 'string' ? options.body : '',
+      subtitle: typeof options.subtitle === 'string' ? options.subtitle : undefined,
+      silent: Boolean(options.silent),
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    });
+    note.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      sendToMain('mantis:notification-click', { id });
+    });
+    note.show();
+    return { shown: true, id };
+  });
+
+  ipcMain.handle('mantis:fs:userDataPath', (event) => {
+    assertTrusted(event);
+    const root = userDataFilesRoot();
+    fs.mkdirSync(root, { recursive: true });
+    return root;
+  });
+
+  ipcMain.handle('mantis:fs:exists', (event, filePath) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    return fs.existsSync(target);
+  });
+
+  ipcMain.handle('mantis:fs:readText', async (event, filePath) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    return fsp.readFile(target, 'utf8');
+  });
+
+  ipcMain.handle('mantis:fs:writeText', async (event, filePath, content) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await fsp.writeFile(target, String(content ?? ''), 'utf8');
+    return true;
+  });
+
+  ipcMain.handle('mantis:fs:readBytes', async (event, filePath) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    const buf = await fsp.readFile(target);
+    return new Uint8Array(buf);
+  });
+
+  ipcMain.handle('mantis:fs:writeBytes', async (event, filePath, data) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    let buf;
+    if (Buffer.isBuffer(data) || ArrayBuffer.isView(data)) {
+      buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    } else if (data instanceof ArrayBuffer) {
+      buf = Buffer.from(data);
+    } else if (Array.isArray(data)) {
+      buf = Buffer.from(data);
+    } else {
+      throw new Error('Data must be a Uint8Array, ArrayBuffer, or byte array');
+    }
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await fsp.writeFile(target, buf);
+    return true;
+  });
+
+  ipcMain.handle('mantis:fs:remove', async (event, filePath) => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(filePath);
+    if (grantedDirs.has(target)) throw new Error('Cannot remove a granted directory root');
+    await fsp.rm(target, { recursive: false, force: true });
+    return true;
+  });
+
+  ipcMain.handle('mantis:fs:list', async (event, dirPath = '') => {
+    assertTrusted(event);
+    const target = resolveAuthorizedFsPath(dirPath ?? '', { allowRootDir: true });
+    const entries = await fsp.readdir(target, { withFileTypes: true });
+    const results = [];
+    for (const entry of entries) {
+      let size = 0;
+      if (!entry.isDirectory()) {
+        const st = await fsp.stat(path.join(target, entry.name)).catch(() => null);
+        size = st ? st.size : 0;
+      }
+      results.push({ name: entry.name, isDirectory: entry.isDirectory(), size });
+    }
+    return results;
+  });
+
+  ipcMain.handle('mantis:tray:setTooltip', (event, tooltip) => {
+    assertTrusted(event);
+    if (!tray) return false;
+    tray.setToolTip(String(tooltip ?? ''));
+    return true;
+  });
+
   ipcMain.handle('mantis:updater:check', async (event) => {
     assertTrusted(event);
     return checkForUpdates();
+  });
+
+  ipcMain.handle('mantis:updater:download', async (event) => {
+    assertTrusted(event);
+    const updater = getAutoUpdater();
+    if (!updater) return false;
+    await updater.downloadUpdate();
+    return true;
+  });
+
+  ipcMain.handle('mantis:updater:install', (event) => {
+    assertTrusted(event);
+    const updater = getAutoUpdater();
+    if (!updater || !updateDownloaded) return false;
+    isQuitting = true;
+    updater.quitAndInstall();
+    return true;
   });
 
   ipcMain.handle('mantis:updater:openDownload', async (event) => {
@@ -510,13 +1434,86 @@ function registerIpc() {
   });
 }
 
+function registerBackendTokenHook() {
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (backendHost && backendToken && trustedWebContents.has(details.webContentsId)) {
+      try {
+        const u = new URL(details.url);
+        if ((u.protocol === 'http:' || u.protocol === 'ws:') && u.host === backendHost) {
+          details.requestHeaders['x-mantis-token'] = backendToken;
+        }
+      } catch {}
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
+}
+
+function closeSplashWindow() {
+  clearTimeout(splashTimer);
+  splashTimer = null;
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    try { splashWindow.close(); } catch {}
+  }
+  splashWindow = null;
+}
+
+function showSplashWindow() {
+  if (splashWindow && !splashWindow.isDestroyed()) return;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) return;
+  const s = runtime.splash && typeof runtime.splash === 'object' ? runtime.splash : {};
+  const bg = s.backgroundColor || runtime.window?.backgroundColor || '#111418';
+  const fg = s.color || '#eef2f6';
+  const title = s.title || runtime.name;
+  const message = s.message || `Starting ${runtime.name}…`;
+  let iconDataUri = '';
+  const iconPath = path.join(__dirname, 'icon.png');
+  try {
+    if (fs.existsSync(iconPath)) {
+      const buf = fs.readFileSync(iconPath);
+      if (buf.length <= 512 * 1024) {
+        iconDataUri = `<img src="data:image/png;base64,${buf.toString('base64')}" alt="" style="width:52px;height:52px;border-radius:12px;margin-bottom:14px" />`;
+      }
+    }
+  } catch {}
+  const splash = new BrowserWindow({
+    width: 360,
+    height: 220,
+    frame: false,
+    resizable: false,
+    center: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    backgroundColor: bg,
+    show: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  splashWindow = splash;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:${escapeHtml(bg)};color:${escapeHtml(fg)};font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-app-region:drag;user-select:none;padding:24px;text-align:center}
+    .title{font-size:16px;font-weight:600;margin-bottom:8px}
+    .msg{opacity:.72;font-size:13px;margin-bottom:16px}
+    .spin{width:20px;height:20px;border:2px solid rgba(128,128,128,.3);border-top-color:currentColor;border-radius:50%;animation:s .75s linear infinite}
+    @keyframes s{to{transform:rotate(360deg)}}
+  </style></head><body>${iconDataUri}<div class="title">${escapeHtml(title)}</div><div class="msg">${escapeHtml(message)}</div><div class="spin"></div></body></html>`;
+  splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+}
+
 async function createWindow() {
   const w = runtime.window || {};
+  const state = loadWindowState(w);
   const iconPath = path.join(__dirname, 'icon.png');
+  const titleBarStyle = w.titleBarStyle || (w.titleBarOverlay && process.platform !== 'darwin' ? 'hidden' : undefined);
   const win = new BrowserWindow({
     title: w.title || runtime.name,
-    width: w.width || 1000,
-    height: w.height || 700,
+    width: state.width,
+    height: state.height,
+    x: state.x,
+    y: state.y,
     minWidth: w.minWidth || 500,
     minHeight: w.minHeight || 360,
     maxWidth: w.maxWidth,
@@ -524,7 +1521,12 @@ async function createWindow() {
     resizable: w.resizable !== false,
     fullscreen: Boolean(w.fullscreen),
     frame: w.decorations !== false,
-    center: w.center !== false,
+    titleBarStyle,
+    titleBarOverlay: process.platform !== 'darwin' ? w.titleBarOverlay : undefined,
+    backgroundColor: w.backgroundColor,
+    vibrancy: process.platform === 'darwin' ? w.vibrancy : undefined,
+    backgroundMaterial: process.platform === 'win32' ? w.backgroundMaterial : undefined,
+    center: state.x === undefined ? w.center !== false : false,
     alwaysOnTop: Boolean(w.alwaysOnTop),
     show: false,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
@@ -533,65 +1535,121 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: false,
+      allowRunningInsecureContent: false,
+      navigateOnDragDrop: false,
     },
   });
   mainWindow = win;
+  const mainWcId = win.webContents.id;
+  trustedWebContents.add(mainWcId);
+  win.on('closed', () => trustedWebContents.delete(mainWcId));
 
-  win.once('ready-to-show', () => {
-    if (!win.isDestroyed()) win.show();
+  let normalBounds = win.getBounds();
+  let saveTimer = null;
+  const scheduleSave = () => {
+    if (!win.isMaximized() && !win.isMinimized() && !win.isFullScreen()) {
+      normalBounds = win.getBounds();
+    }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => persistWindowState(win, normalBounds, w), 250);
+  };
+  win.on('resize', scheduleSave);
+  win.on('move', scheduleSave);
+  win.on('focus', () => sendToMain('mantis:window:focus', { focused: true }));
+  win.on('blur', () => sendToMain('mantis:window:blur', { focused: false }));
+  win.on('maximize', () => {
+    scheduleSave();
+    sendToMain('mantis:window:maximize-change', { maximized: true });
   });
-  setTimeout(() => {
-    if (!win.isDestroyed() && !win.isVisible()) win.show();
-  }, 1500).unref();
+  win.on('unmaximize', () => {
+    scheduleSave();
+    sendToMain('mantis:window:maximize-change', { maximized: false });
+  });
+
+  const revealMainWindow = () => {
+    closeSplashWindow();
+    if (win.isDestroyed()) return;
+    if (state.isMaximized && !w.fullscreen) win.maximize();
+    if (!win.isVisible()) win.show();
+  };
+
+  win.once('ready-to-show', revealMainWindow);
 
   win.on('close', (event) => {
+    clearTimeout(saveTimer);
+    closeSplashWindow();
+    persistWindowState(win, normalBounds, w);
     if (runtime.tray?.enabled && runtime.tray?.hideOnClose && !isQuitting) {
       event.preventDefault();
       win.hide();
     }
   });
 
-  win.webContents.on('will-navigate', (event, url) => {
-    if (!isAllowedOrigin(url)) event.preventDefault();
-  });
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const parsed = new URL(url);
-      if (['http:', 'https:'].includes(parsed.protocol) && !isAllowedOrigin(url)) {
-        shell.openExternal(parsed.toString());
-      }
-    } catch {}
-    return { action: 'deny' };
-  });
+  attachWindowGuards(win, { allowPopups: Boolean(runtime.allowPopups), allowContextMenu: true });
 
   if (process.env.MANTIS_OPEN_DEVTOOLS === '1') {
     win.webContents.openDevTools({ mode: 'detach' });
   }
 
+  if (process.env.MANTIS_SMOKE_TEST === '1') {
+    win.webContents.once('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+      console.error(`MANTIS_SMOKE_FAIL: failed to load ${validatedURL} (${errorCode}: ${errorDescription})`);
+      isQuitting = true;
+      app.exit(1);
+    });
+    win.webContents.on('did-finish-load', async () => {
+      const currentUrl = win.webContents.getURL();
+      if (!currentUrl || currentUrl.startsWith('data:')) return;
+      try {
+        const bridgeReady = await win.webContents.executeJavaScript('Boolean(window.mantis && window.mantis.isMantis)');
+        if (!bridgeReady) throw new Error('window.mantis bridge missing');
+        console.log(`MANTIS_SMOKE_OK:${JSON.stringify({ origin: appOrigin, hasBackend: Boolean(runtime.backend), title: win.getTitle() })}`);
+        isQuitting = true;
+        app.quit();
+      } catch (smokeErr) {
+        console.error(`MANTIS_SMOKE_FAIL: ${smokeErr.message}`);
+        isQuitting = true;
+        app.exit(1);
+      }
+    });
+  }
+
+  if (runtime.backend && runtime.splash !== false) {
+    const delayMs = typeof runtime.splash?.delayMs === 'number' ? runtime.splash.delayMs : 500;
+    splashTimer = setTimeout(() => showSplashWindow(), delayMs);
+  }
+
   try {
+    if (runtime.backend) {
+      const origin = await startBackend();
+      setupBackendDevWatcher(resolveBackendDir());
+      if (!runtime.devUrl) {
+        appOrigin = origin;
+        await win.loadURL(`${origin}/`);
+      }
+    }
     if (runtime.devUrl) {
       appOrigin = new URL(runtime.devUrl).origin;
       await win.loadURL(runtime.devUrl);
-    } else if (runtime.backend) {
-      const port = await getFreePort();
-      const backendDir = path.join(__dirname, 'backend');
-      const entryFile = path.join(backendDir, runtime.backend.entry);
-      backendChild = spawn(process.execPath, [entryFile], {
-        cwd: backendDir,
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOST: '127.0.0.1', PORT: String(port) },
-        stdio: ['ignore', 'inherit', 'inherit'],
-      });
-      await waitForPort(port, backendChild);
-      appOrigin = `http://127.0.0.1:${port}`;
-      await win.loadURL(`${appOrigin}/`);
-    } else {
-      staticServer = await startStaticServer(path.join(__dirname, 'frontend'));
-      const { port } = staticServer.address();
-      appOrigin = `http://127.0.0.1:${port}`;
-      await win.loadURL(`${appOrigin}/`);
+    } else if (!runtime.backend) {
+      appOrigin = 'app://mantis';
+      await win.loadURL('app://mantis/');
     }
+    setTimeout(() => {
+      if (!win.isDestroyed() && !win.isVisible()) revealMainWindow();
+    }, 1500).unref();
   } catch (error) {
-    sendErrorPage(win, error.message);
+    closeSplashWindow();
+    if (process.env.MANTIS_SMOKE_TEST === '1') {
+      console.error(`MANTIS_SMOKE_FAIL: ${error.message}`);
+      isQuitting = true;
+      app.exit(1);
+      return;
+    }
+    const logHint = runtime.backend ? `\n\nLog file: ${getBackendLogPath()}` : '';
+    sendErrorPage(win, error.message, (error.details || '') + logHint);
+    revealMainWindow();
   }
 }
 
@@ -604,10 +1662,42 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin' && fs.existsSync(path.join(__dirname, 'icon.png'))) {
     try { app.dock.setIcon(path.join(__dirname, 'icon.png')); } catch {}
   }
+  if (!runtime.devUrl && !runtime.backend) {
+    registerAppProtocol(path.join(__dirname, 'frontend'));
+  }
+  registerSecurityHandlers();
+  registerBackendTokenHook();
   setupDefaultMenu();
   setupTray();
   registerIpc();
+
+  const userMainPath = path.join(__dirname, 'user-main.cjs');
+  const buildUserContext = () => ({
+    app,
+    BrowserWindow,
+    ipcMain,
+    Menu,
+    dialog,
+    Tray,
+    nativeImage,
+    session,
+    shell,
+    mainWindow,
+    runtime,
+    windowRegistry,
+  });
+  if (runtime.hasUserMain && fs.existsSync(userMainPath)) {
+    const loaded = require(userMainPath);
+    userMainHooks = typeof loaded === 'function' ? { onReady: loaded } : (loaded || {});
+    if (typeof userMainHooks.register === 'function') {
+      await userMainHooks.register(buildUserContext());
+    }
+  }
+
   await createWindow();
+  if (userMainHooks && typeof userMainHooks.onReady === 'function') {
+    await userMainHooks.onReady(buildUserContext());
+  }
   if (runtime.updater?.autoCheck) {
     checkForUpdates().catch(() => {});
   }
@@ -626,15 +1716,16 @@ app.on('window-all-closed', () => {
 });
 app.on('before-quit', () => {
   isQuitting = true;
+  if (backendWatcher) {
+    try { backendWatcher.close(); } catch {}
+    backendWatcher = null;
+  }
   stopBackend();
 });
 app.on('will-quit', () => {
   isQuitting = true;
   stopBackend();
-  if (staticServer) {
-    try { staticServer.close(); } catch {}
-    staticServer = null;
-  }
+  closeBackendLogStream();
 });
 process.on('SIGINT', () => { isQuitting = true; stopBackend(); app.quit(); });
 process.on('SIGTERM', () => { isQuitting = true; stopBackend(); app.quit(); });

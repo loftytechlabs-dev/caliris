@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/loftytechlabs-dev/mantis/schemas/mantis.config.schema.json",
+  "title": "Mantis Desktop Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+" },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9-]*(\\.[a-zA-Z0-9-]+)+$"
+    },
+    "icon": { "type": "string", "description": "Relative path to a .png or .svg icon inside the project." },
+    "frontendDist": { "type": "string", "description": "Relative path to static frontend output containing index.html." },
+    "buildCommand": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "devCommand": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "devUrl": { "type": "string", "format": "uri" },
+    "singleInstance": { "type": "boolean" },
+    "protocol": { "type": "string", "pattern": "^[a-z][a-z0-9+.-]*$" },
+    "installer": { "type": "boolean" },
+    "allowedOrigins": {
+      "type": "array",
+      "items": { "type": "string", "format": "uri" }
+    },
+    "splash": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "title": { "type": "string" },
+            "message": { "type": "string" },
+            "backgroundColor": { "type": "string" },
+            "color": { "type": "string" },
+            "delayMs": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "tray": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "icon": { "type": "string" },
+            "tooltip": { "type": "string" },
+            "hideOnClose": { "type": "boolean" },
+            "menu": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": { "const": "separator" },
+                  "label": { "type": "string", "minLength": 1 },
+                  "action": { "enum": ["toggle", "show", "hide", "quit", "event"] },
+                  "id": { "type": "string", "minLength": 1 },
+                  "accelerator": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "updater": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "github": { "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$" },
+        "url": { "type": "string", "format": "uri" },
+        "autoCheck": { "type": "boolean" },
+        "autoDownload": { "type": "boolean" },
+        "autoInstallOnAppQuit": { "type": "boolean" }
+      }
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "minWidth": { "type": "integer", "minimum": 1 },
+        "minHeight": { "type": "integer", "minimum": 1 },
+        "maxWidth": { "type": "integer", "minimum": 1 },
+        "maxHeight": { "type": "integer", "minimum": 1 },
+        "resizable": { "type": "boolean" },
+        "fullscreen": { "type": "boolean" },
+        "decorations": { "type": "boolean" },
+        "center": { "type": "boolean" },
+        "alwaysOnTop": { "type": "boolean" },
+        "rememberState": { "type": "boolean" },
+        "backgroundColor": { "type": "string" },
+        "titleBarStyle": { "enum": ["default", "hidden", "hiddenInset", "customButtonsOnHover"] },
+        "titleBarOverlay": {
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "color": { "type": "string" },
+                "symbolColor": { "type": "string" },
+                "height": { "type": "integer", "minimum": 1 }
+              }
+            }
+          ]
+        },
+        "vibrancy": {
+          "enum": [
+            "appearance-based", "titlebar", "selection", "menu", "popover", "sidebar",
+            "header", "sheet", "window", "hud", "fullscreen-ui", "tooltip", "content",
+            "under-window", "under-page"
+          ]
+        },
+        "backgroundMaterial": { "enum": ["auto", "none", "mica", "acrylic", "tabbed"] }
+      }
+    },
+    "backend": {
+      "oneOf": [
+        { "const": false },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entry"],
+          "properties": {
+            "entry": { "type": "string", "minLength": 1 },
+            "assets": { "type": "array", "items": { "type": "string" } },
+            "bundle": { "type": "boolean" },
+            "format": { "enum": ["cjs", "esm"] },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "auth": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "locales": {
+      "oneOf": [
+        { "const": "*" },
+        { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+      ]
+    },
+    "signing": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "identity": { "type": "string", "minLength": 1 },
+            "entitlements": { "type": "string", "minLength": 1 },
+            "hardenedRuntime": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "allowPopups": { "type": "boolean" },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "clipboard-read",
+          "clipboard-sanitized-write",
+          "media",
+          "display-capture",
+          "mediaKeySystem",
+          "geolocation",
+          "notifications",
+          "midi",
+          "midiSysex",
+          "pointerLock",
+          "fullscreen",
+          "openExternal",
+          "idle-detection",
+          "window-management",
+          "local-fonts",
+          "storage-access"
+        ]
+      }
+    },
+    "electron": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "main": { "type": "string", "minLength": 1 },
+        "preload": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

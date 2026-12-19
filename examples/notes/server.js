@@ -25,7 +25,7 @@ async function ensureNotesDir() {
   const welcome = {
     id: 'welcome',
     title: 'Welcome to Mantis Notes',
-    body: 'This desktop app is packaged with Mantis (Servo/Verso + Express).\n\n- Notes are saved locally in ~/.mantis-notes\n- Window controls use window.mantis\n- No Chromium or Electron runtime is bundled',
+    body: 'This desktop app is packaged with Mantis (Chromium + Express).\n\n- Notes are saved locally in ~/.mantis-notes\n- Window controls use window.mantis\n- Backend runs via Electron\'s embedded Node runtime',
     updatedAt: new Date().toISOString(),
   };
   await fs.writeFile(path.join(notesDir, 'welcome.json'), JSON.stringify(welcome, null, 2));

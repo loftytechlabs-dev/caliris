@@ -8,7 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { prepare, build, setup, initCi, findPackagedExecutable } = require('../src/mantis.cjs');
+const { startMobileForwarder } = require('../src/mobile-server.cjs');
+const { prepare, build, setup, init, doctor, eject, initCi, findPackagedExecutable, getAvailablePort, pruneElectronLocales } = require('../src/mantis.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -183,7 +184,9 @@ test('auto-detects Next.js and Astro dev commands and initCi generates workflow'
   const workflow = await initCi(nextProject);
   assert.equal(existsSync(workflow), true);
   const yaml = await fs.readFile(workflow, 'utf8');
+  assert.match(yaml, /mantis doctor/);
   assert.match(yaml, /mantis build --installer/);
+  assert.match(yaml, /MANTIS_MAC_IDENTITY/);
 });
 
 test('configures window options and allowedOrigins in mantis.runtime.json', async (t) => {
@@ -239,7 +242,12 @@ test('rejects invalid window and allowedOrigins config', async (t) => {
 test('CLI prints help, reports unknown flags, and setup verifies runtime', async () => {
   const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
-  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|preview\|setup\|init-ci\]/);
+  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|mobile\|preview\|setup\|init\|doctor\|eject\|init-ci\]/);
+  assert.match(stdout, /--mobile/);
+  assert.match(stdout, /--port/);
+  assert.match(stdout, /--tunnel/);
+  assert.match(stdout, /--platform/);
+  assert.match(stdout, /--arch/);
   assert.match(stdout, /--installer/);
   assert.match(stdout, /--devtools/);
   assert.match(stdout, /--rebuild/);
@@ -261,4 +269,453 @@ test('findPackagedExecutable locates macOS .app binary and returns null when mis
     assert.equal(found, path.join(project, 'mantis-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo'));
   }
   assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'mantis-dist')), null);
+});
+
+test('supports hybrid Vite + Express dev mode, backend.port/auth, and window.rememberState', async (t) => {
+  const project = await fixture({
+    'package.json': JSON.stringify({
+      name: 'hybrid-dev',
+      version: '1.0.0',
+      scripts: { dev: 'vite' },
+      dependencies: { express: '^5.0.0' },
+      devDependencies: { vite: '^7.0.0' },
+    }),
+    'node_modules/.keep': '',
+    'server.js': 'console.log("backend");',
+    'mantis.config.json': JSON.stringify({
+      window: { rememberState: false },
+      backend: { entry: 'server.js', port: 4312, auth: false },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const result = await prepare(project, { mode: 'dev' });
+  assert.equal(result.devUrl, 'http://localhost:5173');
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.devMode, true);
+  assert.equal(runtime.devUrl, 'http://localhost:5173');
+  assert.equal(runtime.window.rememberState, false);
+  assert.deepEqual(runtime.backend, { entry: 'mantis-server.cjs', port: 4312, auth: false });
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'mantis-guard.cjs')), false);
+
+  await fs.writeFile(
+    path.join(project, 'mantis.config.json'),
+    JSON.stringify({ backend: { entry: 'server.js', port: 70000 } })
+  );
+  await assert.rejects(prepare(project), /between 1 and 65535/);
+
+  await fs.writeFile(
+    path.join(project, 'mantis.config.json'),
+    JSON.stringify({ window: { rememberState: 'yes' } })
+  );
+  await assert.rejects(prepare(project), /rememberState must be a boolean/);
+});
+
+test('mantis-guard.cjs enforces x-mantis-token on external requests while allowing token and self-fetch', async (t) => {
+  const guardPath = path.resolve(__dirname, '..', 'templates', 'electron', 'mantis-guard.cjs');
+  const project = await fixture({
+    'server.js': `
+      const http = require('node:http');
+      const server = http.createServer(async (req, res) => {
+        if (req.url === '/self') {
+          const r = await fetch('http://127.0.0.1:' + server.address().port + '/ping');
+          const data = await r.json();
+          res.writeHead(r.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ selfStatus: r.status, ping: data }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      server.listen(0, '127.0.0.1', () => {
+        process.env.PORT = String(server.address().port);
+        console.log('PORT:' + server.address().port);
+      });
+    `,
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const { spawn } = require('node:child_process');
+  const token = 'test-secret-token';
+  const child = spawn(process.execPath, ['-r', guardPath, path.join(project, 'server.js')], {
+    env: { ...process.env, MANTIS_AUTH_TOKEN: token },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (!child.killed) child.kill('SIGKILL'); });
+
+  const port = await new Promise((resolve, reject) => {
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString();
+      const m = /PORT:(\d+)/.exec(buf);
+      if (m) resolve(Number(m[1]));
+    });
+    child.once('exit', (code) => reject(new Error(`Server exited early: ${code}`)));
+  });
+
+  const unauth = await fetch(`http://127.0.0.1:${port}/ping`);
+  assert.equal(unauth.status, 403);
+
+  const auth = await fetch(`http://127.0.0.1:${port}/ping`, { headers: { 'x-mantis-token': token } });
+  assert.equal(auth.status, 200);
+  assert.deepEqual(await auth.json(), { ok: true });
+
+  const selfRes = await fetch(`http://127.0.0.1:${port}/self`, { headers: { 'x-mantis-token': token } });
+  assert.equal(selfRes.status, 200);
+  assert.deepEqual(await selfRes.json(), { selfStatus: 200, ping: { ok: true } });
+});
+
+test('getAvailablePort returns preferred port when free and switches when occupied', async (t) => {
+  const net = require('node:net');
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  t.after(() => blocker.close());
+
+  const occupiedPort = blocker.address().port;
+  const fallbackPort = await getAvailablePort(occupiedPort);
+  assert.notEqual(fallbackPort, occupiedPort);
+  assert.ok(fallbackPort > 0);
+
+  const freePort = await getAvailablePort(0);
+  assert.equal(await getAvailablePort(freePort), freePort);
+});
+
+test('supports window chrome, splash, custom tray menu, and bundles electron-updater', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Modern</h1>',
+    'mantis.config.json': JSON.stringify({
+      name: 'Modern App',
+      window: {
+        backgroundColor: '#101418',
+        titleBarStyle: 'hiddenInset',
+        titleBarOverlay: { color: '#101418', symbolColor: '#ffffff', height: 36 },
+        vibrancy: 'under-window',
+        backgroundMaterial: 'mica',
+      },
+      splash: {
+        message: 'Booting engine...',
+        backgroundColor: '#0c0f14',
+        color: '#e5e7eb',
+        delayMs: 300,
+      },
+      tray: {
+        tooltip: 'Modern Tray',
+        menu: [
+          { label: 'Show App', action: 'show' },
+          { label: 'Sync Now', action: 'event', id: 'sync' },
+          { type: 'separator' },
+          { label: 'Quit', action: 'quit' },
+        ],
+      },
+      updater: {
+        github: 'loftytechlabs-dev/mantis',
+        autoCheck: false,
+        autoDownload: false,
+        autoInstallOnAppQuit: true,
+      },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const result = await prepare(project);
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.window.backgroundColor, '#101418');
+  assert.equal(runtime.window.titleBarStyle, 'hiddenInset');
+  assert.deepEqual(runtime.window.titleBarOverlay, { color: '#101418', symbolColor: '#ffffff', height: 36 });
+  assert.equal(runtime.window.vibrancy, 'under-window');
+  assert.equal(runtime.window.backgroundMaterial, 'mica');
+  assert.deepEqual(runtime.splash, {
+    message: 'Booting engine...',
+    backgroundColor: '#0c0f14',
+    color: '#e5e7eb',
+    delayMs: 300,
+  });
+  assert.equal(runtime.tray.menu.length, 4);
+  assert.deepEqual(runtime.tray.menu[1], { label: 'Sync Now', action: 'event', id: 'sync' });
+  assert.equal(runtime.updater.autoDownload, false);
+  assert.equal(runtime.updater.autoInstallOnAppQuit, true);
+  assert.equal(existsSync(path.join(result.generated, 'electron-updater.cjs')), true);
+
+  const yml = await fs.readFile(path.join(result.generated, 'app-update.yml'), 'utf8');
+  assert.match(yml, /provider: github/);
+  assert.match(yml, /owner: loftytechlabs-dev/);
+  assert.match(yml, /repo: mantis/);
+  assert.match(yml, /updaterCacheDirName: modern-app-updater/);
+
+  await fs.writeFile(
+    path.join(project, 'mantis.config.json'),
+    JSON.stringify({ window: { titleBarStyle: 'bogus' } })
+  );
+  await assert.rejects(prepare(project), /titleBarStyle must be one of/);
+
+  await fs.writeFile(
+    path.join(project, 'mantis.config.json'),
+    JSON.stringify({ tray: { menu: [{ label: 'Bad', action: 'explode' }] } })
+  );
+  await assert.rejects(prepare(project), /action must be one of/);
+});
+
+test('init scaffolds mantis.config.json and TS types, and doctor validates project health', async (t) => {
+  const project = await fixture({
+    'package.json': JSON.stringify({ name: 'ts-desktop', version: '1.2.3', devDependencies: { typescript: '^5.0.0' } }),
+    'tsconfig.json': '{}',
+    'src/main.ts': '',
+    'assets/icon.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#3ddc97"/></svg>',
+    'dist/index.html': '<h1>Built</h1>',
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const initRes = await init(project);
+  assert.equal(existsSync(initRes.configPath), true);
+  assert.equal(initRes.config.icon, 'assets/icon.svg');
+  assert.equal(initRes.config.frontendDist, 'dist');
+  assert.equal(existsSync(path.join(project, 'src', 'mantis-env.d.ts')), true);
+
+  await assert.rejects(init(project), /already exists/);
+  await init(project, { force: true });
+
+  const goodReport = await doctor(project);
+  assert.equal(goodReport.ok, true);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ icon: 'missing.svg' }));
+  const badReport = await doctor(project);
+  assert.equal(badReport.ok, false);
+  assert.equal(badReport.checks.find((c) => c.name === 'icon')?.status, 'fail');
+});
+
+test('bundles ESM backends (top-level await + import.meta.url) and validates build target flags', async (t) => {
+  const project = await fixture({
+    'package.json': JSON.stringify({ name: 'esm-app', version: '1.0.0', type: 'module', dependencies: { express: '^5.0.0' } }),
+    'node_modules/cjs-helper/package.json': JSON.stringify({ name: 'cjs-helper', type: 'commonjs' }),
+    'node_modules/cjs-helper/index.js': 'module.exports = { greeting: "from-cjs" };',
+    'server.mjs': `
+      import helper from 'cjs-helper';
+      const msg = await Promise.resolve(helper.greeting);
+      console.log('ESM_READY:' + msg + ':' + Boolean(import.meta.url));
+    `,
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  assert.equal(existsSync(path.join(prepared.generated, 'backend', 'mantis-server.mjs')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.backend.entry, 'mantis-server.mjs');
+
+  const electronBin = require('electron');
+  const { stdout } = await execFileAsync(
+    electronBin,
+    ['-r', path.join(prepared.generated, 'backend', 'mantis-guard.cjs'), path.join(prepared.generated, 'backend', 'mantis-server.mjs')],
+    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MANTIS_AUTH_TOKEN: 'tok' } }
+  );
+  assert.match(stdout, /ESM_READY:from-cjs:true/);
+
+  await assert.rejects(build(project, { platform: 'linux', arch: 'universal' }), /only supported for macOS/);
+  await assert.rejects(build(project, { platform: 'solaris' }), /Unsupported platform/);
+});
+
+test('validates locales/signing config and prunes unused Electron locales', async (t) => {
+  const macDir = await fixture({
+    'Electron.app/Contents/Resources/en.lproj/loc.strings': 'ok',
+    'Electron.app/Contents/Resources/en_GB.lproj/loc.strings': 'ok',
+    'Electron.app/Contents/Resources/fr.lproj/loc.strings': 'remove',
+    'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj/loc': 'ok',
+    'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/ja.lproj/loc': 'remove',
+  });
+  const winDir = await fixture({
+    'locales/en-US.pak': 'ok',
+    'locales/en-GB.pak': 'ok',
+    'locales/es.pak': 'remove',
+    'locales/de.pak': 'remove',
+  });
+  const project = await fixture({
+    'index.html': '<h1>Trimmed</h1>',
+    'mantis.config.json': JSON.stringify({
+      locales: ['en', 'es'],
+      signing: { identity: 'Developer ID Application: Test', hardenedRuntime: true },
+    }),
+  });
+  t.after(() => Promise.all([
+    fs.rm(macDir, { recursive: true, force: true }),
+    fs.rm(winDir, { recursive: true, force: true }),
+    fs.rm(project, { recursive: true, force: true }),
+  ]));
+
+  const macRemoved = await pruneElectronLocales({ buildPath: macDir, platform: 'darwin' }, ['en']);
+  assert.equal(macRemoved, 2);
+  assert.equal(existsSync(path.join(macDir, 'Electron.app/Contents/Resources/en.lproj')), true);
+  assert.equal(existsSync(path.join(macDir, 'Electron.app/Contents/Resources/en_GB.lproj')), true);
+  assert.equal(existsSync(path.join(macDir, 'Electron.app/Contents/Resources/fr.lproj')), false);
+  assert.equal(existsSync(path.join(macDir, 'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/ja.lproj')), false);
+
+  const winRemoved = await pruneElectronLocales({ buildPath: winDir, platform: 'win32' }, ['en']);
+  assert.equal(winRemoved, 2);
+  assert.equal(existsSync(path.join(winDir, 'locales/en-US.pak')), true);
+  assert.equal(existsSync(path.join(winDir, 'locales/es.pak')), false);
+
+  const starRemoved = await pruneElectronLocales({ buildPath: winDir, platform: 'win32' }, '*');
+  assert.equal(starRemoved, 0);
+
+  const prepared = await prepare(project);
+  assert.deepEqual(prepared.locales, ['en', 'es']);
+  assert.deepEqual(prepared.signing, { enabled: true, identity: 'Developer ID Application: Test', hardenedRuntime: true });
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ locales: [] }));
+  await assert.rejects(prepare(project), /locales must be/);
+});
+
+test('validates permissions and allowPopups config', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Secure</h1>',
+    'mantis.config.json': JSON.stringify({
+      allowedOrigins: ['https://auth.example.com'],
+      allowPopups: true,
+      permissions: ['geolocation', 'media', 'geolocation'],
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.allowPopups, true);
+  assert.deepEqual(runtime.permissions, ['geolocation', 'media']);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ permissions: ['camera-hack'] }));
+  await assert.rejects(prepare(project), /Unsupported permission/);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ allowPopups: 'yes' }));
+  await assert.rejects(prepare(project), /allowPopups must be a boolean/);
+});
+
+test('mobile port forwarder serves static app with mobile shim, port fallback, and remote log endpoint', async (t) => {
+  const net = require('node:net');
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, '0.0.0.0', resolve));
+  t.after(() => blocker.close());
+  const busyPort = blocker.address().port;
+
+  const project = await fixture({
+    'index.html': '<!doctype html><html><body><h1>Phone Ready</h1></body></html>',
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  const forwarder = await startMobileForwarder(prepared, { port: busyPort });
+  t.after(() => forwarder.close());
+
+  assert.notEqual(forwarder.port, busyPort);
+  const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
+  assert.match(html, /<h1>Phone Ready<\/h1>/);
+  assert.match(html, /\/__mantis\/mobile\.js/);
+
+  const script = await fetch(`${forwarder.localUrl}/__mantis/mobile.js`).then((r) => r.text());
+  assert.match(script, /mobile-web/);
+  assert.match(script, /__mantis\/log/);
+
+  const logRes = await fetch(`${forwarder.localUrl}/__mantis/log`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ level: 'log', args: ['hello from phone'] }),
+  });
+  assert.equal(logRes.status, 204);
+});
+
+test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades', async (t) => {
+  const http = require('node:http');
+  const net = require('node:net');
+
+  const upstreamDev = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><html><body><p>Dev:${req.headers.host}</p></body></html>`);
+  });
+  upstreamDev.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    socket.write('WS_OK');
+    socket.end();
+  });
+  await new Promise((resolve) => upstreamDev.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstreamDev.close());
+
+  const project = await fixture({
+    'package.json': JSON.stringify({
+      name: 'hybrid-mobile',
+      version: '1.0.0',
+      dependencies: { express: '^5.0.0' },
+    }),
+    'node_modules/.keep': '',
+    'server.js': `
+      const http = require('node:http');
+      const srv = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ api: true, url: req.url }));
+      });
+      srv.listen(Number(process.env.PORT), '127.0.0.1');
+    `,
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const devUrl = `http://127.0.0.1:${upstreamDev.address().port}`;
+  const prepared = await prepare(project, { mode: 'dev', url: devUrl });
+  const backendPort = await getAvailablePort(0);
+  const forwarder = await startMobileForwarder(prepared, {
+    port: 0,
+    backendPort,
+    manageBackend: true,
+    electronBin: require('electron'),
+  });
+  t.after(() => forwarder.close());
+
+  const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
+  assert.match(html, new RegExp(`Dev:127\\.0\\.0\\.1:${upstreamDev.address().port}`));
+  assert.match(html, /\/__mantis\/mobile\.js/);
+
+  const apiJson = await fetch(`${forwarder.localUrl}/api/ping`).then((r) => r.json());
+  assert.deepEqual(apiJson, { api: true, url: '/api/ping' });
+
+  const wsPayload = await new Promise((resolve, reject) => {
+    const client = net.connect(forwarder.port, '127.0.0.1', () => {
+      client.write(`GET /hmr HTTP/1.1\r\nHost: 127.0.0.1:${forwarder.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+    });
+    let buf = '';
+    client.on('data', (chunk) => { buf += chunk.toString('utf8'); });
+    client.on('end', () => resolve(buf));
+    client.on('error', reject);
+  });
+  assert.match(wsPayload, /101 Switching Protocols/);
+  assert.match(wsPayload, /WS_OK/);
+});
+
+test('bundles custom electron.main/preload hooks and ejects standalone project', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Custom Hooks</h1>',
+    'electron/main.js': 'exports.register = ({ ipcMain }) => { ipcMain.handle("custom:echo", (_e, v) => v); };',
+    'electron/preload.js': 'const { contextBridge, ipcRenderer } = require("electron"); contextBridge.exposeInMainWorld("customApi", { echo: (v) => ipcRenderer.invoke("custom:echo", v) });',
+    'mantis.config.json': JSON.stringify({
+      name: 'Hooks App',
+      electron: { main: 'electron/main.js', preload: 'electron/preload.js' },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  assert.equal(existsSync(path.join(prepared.generated, 'user-main.cjs')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.hasUserMain, true);
+  const preloadCode = await fs.readFile(path.join(prepared.generated, 'preload.js'), 'utf8');
+  assert.match(preloadCode, /customApi/);
+  assert.match(preloadCode, /exposeInMainWorld/);
+
+  const ejectedDir = await eject(project);
+  assert.equal(existsSync(path.join(ejectedDir, 'main.js')), true);
+  assert.equal(existsSync(path.join(ejectedDir, '.mantis-ejected')), true);
+  const ejectedPkg = JSON.parse(await fs.readFile(path.join(ejectedDir, 'package.json'), 'utf8'));
+  assert.equal(ejectedPkg.scripts.start, 'electron .');
+  assert.ok(ejectedPkg.devDependencies.electron);
+  await eject(project);
+
+  const nonMantisDir = path.join(project, 'keep-dir');
+  await fs.mkdir(nonMantisDir);
+  await assert.rejects(eject(project, { out: nonMantisDir }), /already exists/);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ electron: { main: 'electron/missing.js' } }));
+  await assert.rejects(prepare(project), /does not exist/);
 });
