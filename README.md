@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/mantis-logo.png" alt="Mantis logo" width="140" />
+  <img src="https://raw.githubusercontent.com/loftytechlabs-dev/mantis/main/assets/mantis-logo.png" alt="Mantis logo" width="140" />
 </p>
 
 <h1 align="center">Mantis</h1>
@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/npm/v/mantis-desktop?style=flat-square&color=3ddc97" alt="npm version" />
   <img src="https://img.shields.io/badge/Node.js-22.12%2B-3ddc97?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.12+" />
   <img src="https://img.shields.io/badge/Electron-45.8.2-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.8.2" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-1f2937?style=flat-square" alt="Platforms" />
@@ -19,7 +20,7 @@
 Mantis packages plain HTML/CSS/JS, frontend frameworks (React, Vue, Vite, SvelteKit, Remix, Astro, Next.js), and full-stack Node.js apps (Express, Fastify, Koa, Hono, `node:sqlite`) into hardened Chromium desktop apps **without writing `main.js`, `preload.js`, IPC boilerplate, or `electron-builder` configs**. You only need **Node.js 22.12+**.
 
 <p align="center">
-  <img src="assets/screenshots/mantis-notes-desktop.png" alt="Mantis Notes running as a desktop app" width="880" />
+  <img src="https://raw.githubusercontent.com/loftytechlabs-dev/mantis/main/assets/screenshots/mantis-notes-desktop.png" alt="Mantis Notes running as a desktop app" width="880" />
 </p>
 
 ---
@@ -32,19 +33,19 @@ Run your app in a Chromium desktop window, or forward it to your phone over Wi-F
   <tr>
     <td width="56%" valign="top">
       <p align="center"><strong><code>mantis mobile</code> — LAN Port Forwarding &amp; QR</strong></p>
-      <img src="assets/screenshots/cli-mobile-qr.png" alt="mantis mobile terminal QR output" />
+      <img src="https://raw.githubusercontent.com/loftytechlabs-dev/mantis/main/assets/screenshots/cli-mobile-qr.png" alt="mantis mobile terminal QR output" />
     </td>
     <td width="44%" valign="top">
       <p align="center"><strong>Phone View (Responsive + Mobile Bridge)</strong></p>
       <p align="center">
-        <img src="assets/screenshots/mantis-notes-mobile.png" alt="Mantis Notes on mobile viewport" width="290" />
+        <img src="https://raw.githubusercontent.com/loftytechlabs-dev/mantis/main/assets/screenshots/mantis-notes-mobile.png" alt="Mantis Notes on mobile viewport" width="290" />
       </p>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="assets/screenshots/cli-doctor-build.png" alt="mantis doctor and mantis build CLI output" width="860" />
+  <img src="https://raw.githubusercontent.com/loftytechlabs-dev/mantis/main/assets/screenshots/cli-doctor-build.png" alt="mantis doctor and mantis build CLI output" width="860" />
 </p>
 
 ---
@@ -54,10 +55,10 @@ Run your app in a Chromium desktop window, or forward it to your phone over Wi-F
 ### Install
 
 ```sh
-npm install -g github:loftytechlabs-dev/mantis
+npm install -g mantis-desktop
 ```
 
-*(Or run without installing globally via `npx github:loftytechlabs-dev/mantis <command>`.)*
+*(Or run directly with `npx mantis-desktop <command>`, or from GitHub via `npm install -g github:loftytechlabs-dev/mantis`.)*
 
 ### Run, Preview on Phone, or Package
 

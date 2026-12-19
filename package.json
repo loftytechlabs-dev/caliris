@@ -1,8 +1,27 @@
 {
   "name": "mantis-desktop",
   "version": "0.1.0",
-  "description": "Package web projects as zero-config Chromium desktop apps",
+  "description": "Zero-boilerplate CLI to turn web and full-stack Node.js projects into Chromium desktop apps with mobile LAN/QR preview",
+  "keywords": [
+    "electron",
+    "desktop",
+    "cli",
+    "chromium",
+    "packager",
+    "zero-config",
+    "vite",
+    "react",
+    "nextjs",
+    "express",
+    "sqlite",
+    "mobile-preview"
+  ],
+  "author": "LoftyTechLabs",
   "license": "MIT",
+  "homepage": "https://github.com/loftytechlabs-dev/mantis#readme",
+  "bugs": {
+    "url": "https://github.com/loftytechlabs-dev/mantis/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/loftytechlabs-dev/mantis.git"
