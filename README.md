@@ -1,24 +1,112 @@
 <p align="center">
-  <img src="assets/mantis-logo.png" alt="Mantis logo" width="160" />
+  <img src="assets/mantis-logo.png" alt="Mantis logo" width="140" />
 </p>
 
-# Mantis
+<h1 align="center">Mantis</h1>
 
-Mantis is a zero-boilerplate CLI for turning web projects—plain HTML/CSS/JS, Vite/React/Vue/SvelteKit/Astro/Next.js, or full-stack Node apps (Express/Fastify/Koa/Hono)—into Chromium-powered desktop apps using a prebuilt runtime.
+<p align="center">
+  <strong>Zero-boilerplate CLI to turn any web or full-stack Node.js project into a Chromium desktop app — with live mobile LAN/QR preview.</strong>
+</p>
 
-**No Rust, Cargo, C++ compilers, or Electron boilerplate (`main.js`, `preload.js`, `electron-builder` configs) required.** You only need **Node.js 22.12+**.
+<p align="center">
+  <img src="https://img.shields.io/badge/Node.js-22.12%2B-3ddc97?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.12+" />
+  <img src="https://img.shields.io/badge/Electron-45.8.2-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.8.2" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-1f2937?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Tests-25%20passing-3ddc97?style=flat-square" alt="25 passing tests" />
+  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+</p>
 
-## Installation
+Mantis packages plain HTML/CSS/JS, frontend frameworks (React, Vue, Vite, SvelteKit, Remix, Astro, Next.js), and full-stack Node.js apps (Express, Fastify, Koa, Hono, `node:sqlite`) into hardened Chromium desktop apps **without writing `main.js`, `preload.js`, IPC boilerplate, or `electron-builder` configs**. You only need **Node.js 22.12+**.
 
-Install Mantis globally from GitHub:
+<p align="center">
+  <img src="assets/screenshots/mantis-notes-desktop.png" alt="Mantis Notes running as a desktop app" width="880" />
+</p>
+
+---
+
+## Live Preview: Desktop + Phone in One CLI
+
+Run your app in a Chromium desktop window, or forward it to your phone over Wi-Fi with a QR code, remote phone logs, and live reload — no native mobile SDK required during web development.
+
+<table>
+  <tr>
+    <td width="56%" valign="top">
+      <p align="center"><strong><code>mantis mobile</code> — LAN Port Forwarding &amp; QR</strong></p>
+      <img src="assets/screenshots/cli-mobile-qr.png" alt="mantis mobile terminal QR output" />
+    </td>
+    <td width="44%" valign="top">
+      <p align="center"><strong>Phone View (Responsive + Mobile Bridge)</strong></p>
+      <p align="center">
+        <img src="assets/screenshots/mantis-notes-mobile.png" alt="Mantis Notes on mobile viewport" width="290" />
+      </p>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/screenshots/cli-doctor-build.png" alt="mantis doctor and mantis build CLI output" width="860" />
+</p>
+
+---
+
+## Quick Start
+
+### Install
 
 ```sh
 npm install -g github:loftytechlabs-dev/mantis
 ```
 
-*(Or run directly without installing globally via `npx github:loftytechlabs-dev/mantis <command>`.)*
+*(Or run without installing globally via `npx github:loftytechlabs-dev/mantis <command>`.)*
 
-The prebuilt Chromium binary is downloaded and cached automatically on first use (or upfront via `mantis setup`).
+### Run, Preview on Phone, or Package
+
+```sh
+# 1. Run any web or Node project as a live Chromium desktop app
+mantis dev ./my-app
+
+# 2. Test the same app live on your phone (prints LAN URL + QR code + streams phone logs)
+mantis mobile ./my-app
+mantis dev ./my-app --mobile        # Desktop window + phone forwarding together
+
+# 3. Package a production desktop app (+ OS installer)
+mantis build ./my-app --installer
+```
+
+---
+
+## How Mantis Works
+
+```mermaid
+flowchart LR
+  P["Your Web / Full-Stack Project"] --> C{"Mantis CLI"}
+  C -->|"Static / Vite / Next / Astro"| S["app://mantis/ inside app.asar<br/>(Persistent localStorage & IndexedDB)"]
+  C -->|"Express / Fastify / Koa / Hono"| B["esbuild Bundle + Native Addons<br/>(app.asar.unpacked/backend)"]
+  B -->|"ELECTRON_RUN_AS_NODE=1"| G["127.0.0.1:$PORT + mantis-guard.cjs<br/>(Per-launch x-mantis-token + backend.log)"]
+  C -->|"mantis mobile / --mobile"| M["0.0.0.0:4173 + QR + WS/HMR Proxy<br/>(Phone Shim + Remote Console Logs)"]
+  S --> W["Hardened BrowserWindow<br/>(window.mantis Bridge)"]
+  G --> W
+```
+
+---
+
+## Benchmarks
+
+Measured on **macOS (`x64`)**, **Intel Core i7-9750H (2.60 GHz)**, **16 GB RAM**, **Node v25.9.0**, **Electron 45.8.2** (with the prebuilt Electron binary cached locally and default `locales: ["en"]` pruning enabled):
+
+| Example | Stack | Build Time | `.app` Size (`du -sh`) | Installer / Backend Bundle | Cold → Warm Launch |
+|---|---|---:|---:|---|---:|
+| [examples/plain](examples/plain) | Static HTML/CSS/JS | `4.63s` | `258M` | — (`app.asar` + `app://mantis`) | `5.45s` → `1.43s` |
+| [examples/react-vite](examples/react-vite) | React 19 + Vite 7 | `6.37s` | `259M` | — (includes `801ms` `vite build`) | `6.85s` → `1.33s` |
+| [examples/express](examples/express) | Express 5 server | `5.12s` | `260M` | `mantis-server.cjs`: `1.14 MB` (vs `3.9M` `node_modules`) | `6.11s` → `2.25s` |
+| [examples/notes](examples/notes) | Full-stack Notes + DMG | `17.12s` | `260M` | `.dmg`: `132.1 MB`; `mantis-server.cjs`: `1.15 MB` (vs `3.9M` `node_modules`) | `6.02s` → `1.94s` |
+
+- **Highlights:**
+  - **Locale pruning** trims unused `.lproj`/`.pak` files by default (`locales: ["en"]`), reducing uncompressed `.app` size from `~268–269M` down to `258–260M` and compressed `.dmg` down to `132.1 MB`.
+  - **Backend bundling** shrinks Express dependencies from `3.9M` `node_modules` into a single `1.14–1.15 MB` `mantis-server.cjs` while keeping any native `.node` addons unpacked in `app.asar.unpacked/backend`.
+  - **Automated test suite (`npm test`):** **25/25 tests** run in `~3.6s`.
+
+---
 
 ## Commands
 
@@ -29,7 +117,7 @@ mantis mobile [dir] [--port <port>] [--tunnel] [--url <url>] [--desktop]
                                                 # Forward the app over LAN with QR code to view on your phone
 mantis build [dir] [--out <dir>] [--platform <os>] [--arch <arch>] [--installer]
                                                 # Package desktop app into ./mantis-dist/
-mantis preview [dir] [--out <dir>] [--rebuild]  # Launch the built app (builds first if missing)
+mantis preview [dir] [--out <dir>] [--rebuild]  # Launch the built desktop app (builds first if missing)
 mantis prepare [dir]                            # Generate app shell in .mantis/generated without packaging
 mantis eject [dir] [--out <dir>] [--force]      # Export standalone Electron project into ./mantis-ejected/
 mantis init [dir] [--force]                     # Scaffold mantis.config.json (and mantis-env.d.ts for TS)
@@ -40,43 +128,45 @@ mantis init-ci [dir]                            # Create .github/workflows/manti
 
 - `--platform`: `darwin` (`macos`), `win32` (`windows`), or `linux`
 - `--arch`: `x64`, `arm64`, `ia32`, `armv7l`, or `universal` (macOS only)
-- `--tunnel`: opens an off-LAN HTTPS tunnel via `cloudflared` or `ngrok` if installed, printing a QR code in the terminal
+- `--tunnel`: opens an off-LAN HTTPS tunnel via `cloudflared` or `ngrok` if installed, printing a second QR code in the terminal
 
-## Supported Project Types
+---
 
-- **Plain HTML/CSS/JS folder:** Only `index.html` is required (no `package.json` needed). Static apps are served from a fixed `app://mantis/` origin inside `app.asar`, so `localStorage`, `IndexedDB`, and cookies persist across launches. See [examples/plain](examples/plain).
-- **Frontend frameworks (React, Vue, Vite, SvelteKit, Remix/React Router, Astro, Next.js):** Mantis reads your existing `package.json`, auto-starts your dev server in `mantis dev` (Vite/SvelteKit/Remix on `:5173`, Astro on `:4321`, Next.js on `:3000`), and runs `build` in `mantis build` (looking for `dist/`, `build/`, `out/`, or root `index.html`). See [examples/react-vite](examples/react-vite).
-- **Full-stack Node apps (Express, Fastify, Koa, Hono):** Mantis detects your server entry (`server.js`, `server.mjs`, `package.json` `main`, etc.) or `.next/standalone/server.js`, bundles pure-JS dependencies via `esbuild` (`mantis-server.cjs` or `mantis-server.mjs` for ESM / top-level `await`), preserves native `.node` addons inside `app.asar.unpacked/backend`, serves it via Electron's embedded Node runtime (`ELECTRON_RUN_AS_NODE=1`) on `127.0.0.1:$PORT` with rotating logs in `logs/backend.log`, protects local endpoints with a per-launch `x-mantis-token` guard (`mantis-guard.cjs`), supports hybrid frontend + backend `mantis dev` with live backend restarts, and terminates cleanly on exit. See [examples/express](examples/express) and [examples/notes](examples/notes).
+## Supported Stacks & Databases
+
+- **Plain HTML/CSS/JS:** Only `index.html` is required (no `package.json` needed). Served from a fixed `app://mantis/` origin inside `app.asar` so `localStorage`, `IndexedDB`, and cookies persist across launches. See [examples/plain](examples/plain).
+- **Frontend Frameworks:** Auto-detects Vite, React, Vue, SvelteKit, Remix, React Router (`:5173`), Astro (`:4321`), and Next.js (`:3000`); any other bundler works via `buildCommand`, `devCommand`, and `frontendDist`. See [examples/react-vite](examples/react-vite).
+- **Full-Stack Node.js:** Auto-detects **Express**, **Fastify**, **Koa**, **Hono**, and **Next.js `output: "standalone"`**, or any custom Node server via `backend.entry` (CJS, ESM with top-level `await`, or TypeScript). Supports hybrid frontend dev server + Node backend in `mantis dev` and `mantis mobile` (auto-switching `backend.port` if busy). See [examples/express](examples/express) and [examples/notes](examples/notes).
+- **Databases:**
+  - **Local SQL:** Electron 45's embedded Node includes built-in **`node:sqlite` (`DatabaseSync`)** with zero native build steps. `better-sqlite3`, `sqlite3`, `@libsql/client`, and `sql.js` also work (native `.node` binaries stay unpacked in `app.asar.unpacked/backend`).
+  - **Remote / Cloud DBs:** Use `pg`, `mysql2`, `mongodb`, `ioredis`, `@supabase/supabase-js`, Prisma, or Drizzle in your Node backend (or hosted REST/SDKs from the frontend with `allowedOrigins`).
+  - **Built-in No-Backend Storage:** `IndexedDB`, `window.mantis.store`, and `window.mantis.fs`.
 
 ### Current Limitations
-- **Cross-OS native addons & installers:** Packaging with `--platform`/`--arch` works across OSes for pure-JS apps, but native `.node` addons and OS-native installers (`.dmg` on macOS, NSIS `.exe` on Windows, `.deb` on Linux) require building on the matching target OS. Use `mantis init-ci` to build all three via GitHub Actions.
+- **Cross-OS native addons & installers:** Packaging with `--platform`/`--arch` works across OSes for pure-JS apps, while native `.node` addons and OS-native installers (`.dmg` on macOS, NSIS `.exe` on Windows, `.deb` on Linux) require building on the matching target OS. Use `mantis init-ci` to build all three via GitHub Actions.
 - **Verification status:** Built and runtime-tested on **macOS (`x64`)**; Windows NSIS and Linux `.deb`/headless runtime behavior are wired in CI ([.github/workflows/build-examples.yml](.github/workflows/build-examples.yml)) and need matrix verification ([RELEASE.md](RELEASE.md)).
-- **Not yet supported:** Python backends (FastAPI/Flask/Django), multiple simultaneous backend services, and bundled external databases (use embedded storage such as SQLite, `window.mantis.fs`, or `window.mantis.store`).
+- **Not yet supported:** Non-Node backends (Python/Go/Rust), bundled external DB server daemons (Postgres/MySQL/MongoDB), and multiple simultaneous backend processes.
 
-## Benchmarks
+---
 
-Measured on **macOS 26.2 (`x64`)**, **Intel Core i7-9750H (2.60 GHz)**, **16 GB RAM**, **Node v25.9.0**, **Electron 45.8.2** (with the prebuilt Electron binary already cached locally):
+## Mantis vs Raw Electron
 
-| Example | Type | Build Time | `.app` Size (`du -sh`) | Installer / Backend Bundle | Backend Cold → Warm Ready |
-|---|---|---:|---:|---|---:|
-| [examples/plain](examples/plain) | Static HTML/CSS/JS | `5.78s` | `268M` | — | — |
-| [examples/react-vite](examples/react-vite) | React 19 + Vite 7 | `6.49s` | `269M` | — | — |
-| [examples/express](examples/express) | Express 5 server | `3.46s` | `264M` | `mantis-server.cjs`: `1.1 MB` (vs `3.9M` `node_modules`) | `7.30s` → `1.12s` |
-| [examples/notes](examples/notes) | Full-stack Notes + DMG | `14.20s` | `262M` | `.dmg`: `134.0 MB`; `mantis-server.cjs`: `1.1 MB` (vs `3.9M` `node_modules`) | `5.44s` → `0.98s` |
+| Area | Raw Electron | Mantis |
+|---|---|---|
+| **Setup** | Maintain `main.js`, `preload.js`, IPC channels, icon converters, `electron-builder` configs | Zero boilerplate; optional `mantis.config.json` (`mantis init`) |
+| **Static Apps** | `file://` quirks or custom HTTP server | Built-in `app://mantis/` protocol + SPA fallback + Range streaming |
+| **Node Backends** | Manual bundling, port picking, `ELECTRON_RUN_AS_NODE=1`, log rotation, localhost auth | Auto-bundled CJS/ESM + unpacked `.node` addons + `mantis-guard.cjs` + `backend.log` + splash |
+| **Desktop APIs** | Write every bridge from scratch | Ready-to-use `window.mantis` + [types/mantis.d.ts](types/mantis.d.ts) + window state persistence |
+| **Phone Testing** | Manual IP/proxy setup | `mantis mobile` LAN/QR forwarding + WebSocket HMR proxy + phone log streaming |
+| **Escape Hatch** | Full low-level control | `electron.main` / `electron.preload` hooks + `mantis eject` when you want raw Electron |
 
-- **Notes:**
-  - `react-vite` build time includes running `vite build`. `notes` build time includes `hdiutil` `.dmg` compression.
-  - Packaged `.app` size (`~262–269M`) reflects the uncompressed Chromium + Node runtime (`du -sh`); compressed distribution via `.dmg` reduces `Mantis Notes` to `134.0 MB`, and default `locales: ["en"]` pruning trims unused Electron locale packs during packaging.
-  - Cold startup includes macOS's first-launch scan of a newly packaged unsigned `.app`; subsequent warm launches bring the Express backend online in `~1.0–1.1s` (and cold starts over `500ms` automatically show a lightweight splash window).
-  - Automated CLI test suite (`npm test`, 25 tests) runs in `~3.4s`.
+---
 
 ## Desktop Bridge (`window.mantis`)
 
 Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: false`, default-deny web/device permissions (opt-in via `permissions`), origin-checked IPC restricted to your app's own local origin, and a navigation guard locked to your app origin plus any configured `allowedOrigins` (with optional sandboxed `allowPopups: true` for OAuth flows). External links open in the user's default browser. Window size/position is remembered across launches (`window-state.json`), native right-click context menus are wired automatically, and macOS configures standard `appMenu`, `editMenu`, and `windowMenu` entries.
 
 TypeScript declarations are included at [types/mantis.d.ts](types/mantis.d.ts) (`mantis-desktop/types`) and scaffolded automatically by `mantis init`.
-
-Available in frontend JavaScript via `window.mantis`:
 
 - **App & Deep Links (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `quit()`
 - **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
@@ -90,9 +180,11 @@ Available in frontend JavaScript via `window.mantis`:
 - **Tray (`window.mantis.tray`):** `setTooltip(tooltip)`, `onClick(cb)`, `onMenuClick(cb)`
 - **Auto-Updater (`window.mantis.updater`):** `check()`, `download()`, `install()`, `openDownload()`, `onAvailable(cb)`, `onNotAvailable(cb)`, `onProgress(cb)`, `onDownloaded(cb)`, `onError(cb)` *(uses `electron-updater` in packaged apps with graceful release-API fallback)*
 
+---
+
 ## Configuration (`mantis.config.json`)
 
-Most projects need zero configuration. Run `mantis init` or add `mantis.config.json` to customize metadata, icons (`.png` or `.svg`), window chrome, splash, tray, deep links, updater, locales, signing, or backend settings (validated against [schemas/mantis.config.schema.json](schemas/mantis.config.schema.json)):
+Most projects need zero configuration. Run `mantis init` or add `mantis.config.json` to customize metadata, icons (`.png` or `.svg`), window chrome, splash, tray, deep links, updater, locales, signing, permissions, Electron hooks, or backend settings (validated against [schemas/mantis.config.schema.json](schemas/mantis.config.schema.json)):
 
 ```json
 {
