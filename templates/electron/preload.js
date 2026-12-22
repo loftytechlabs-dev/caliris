@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('mantis', Object.freeze({
     info: () => ipcRenderer.invoke('mantis:app:info'),
     getLaunchUrl: () => ipcRenderer.invoke('mantis:app:getLaunchUrl'),
     onOpenUrl: (callback) => subscribe('mantis:open-url', callback),
+    setBadgeCount: (count) => ipcRenderer.invoke('mantis:app:setBadgeCount', count),
     quit: () => ipcRenderer.invoke('mantis:app:quit'),
   }),
   window: Object.freeze({
@@ -26,6 +27,7 @@ contextBridge.exposeInMainWorld('mantis', Object.freeze({
     toggleMaximize: () => ipcRenderer.invoke('mantis:window:toggleMaximize'),
     close: () => ipcRenderer.invoke('mantis:window:close'),
     setFullscreen: (fullscreen) => ipcRenderer.invoke('mantis:window:setFullscreen', fullscreen),
+    setProgressBar: (progress) => ipcRenderer.invoke('mantis:window:setProgressBar', progress),
     isMaximized: () => ipcRenderer.invoke('mantis:window:isMaximized'),
     isFocused: () => ipcRenderer.invoke('mantis:window:isFocused'),
     isFullscreen: () => ipcRenderer.invoke('mantis:window:isFullscreen'),
@@ -62,6 +64,28 @@ contextBridge.exposeInMainWorld('mantis', Object.freeze({
     keys: () => ipcRenderer.invoke('mantis:store:keys'),
     all: () => ipcRenderer.invoke('mantis:store:all'),
   }),
+  secureStore: Object.freeze({
+    isAvailable: () => ipcRenderer.invoke('mantis:secureStore:isAvailable'),
+    get: (key) => ipcRenderer.invoke('mantis:secureStore:get', key),
+    set: (key, value) => ipcRenderer.invoke('mantis:secureStore:set', key, value),
+    delete: (key) => ipcRenderer.invoke('mantis:secureStore:delete', key),
+    keys: () => ipcRenderer.invoke('mantis:secureStore:keys'),
+    clear: () => ipcRenderer.invoke('mantis:secureStore:clear'),
+  }),
+  db: Object.freeze({
+    query: (sql, params, dbName) => ipcRenderer.invoke('mantis:db:query', sql, params, dbName),
+    get: (sql, params, dbName) => ipcRenderer.invoke('mantis:db:get', sql, params, dbName),
+    run: (sql, params, dbName) => ipcRenderer.invoke('mantis:db:run', sql, params, dbName),
+    exec: (sql, dbName) => ipcRenderer.invoke('mantis:db:exec', sql, dbName),
+    transaction: (statements, dbName) => ipcRenderer.invoke('mantis:db:transaction', statements, dbName),
+  }),
+  shortcuts: Object.freeze({
+    register: (accelerator, id) => ipcRenderer.invoke('mantis:shortcuts:register', accelerator, id),
+    unregister: (accelerator) => ipcRenderer.invoke('mantis:shortcuts:unregister', accelerator),
+    unregisterAll: () => ipcRenderer.invoke('mantis:shortcuts:unregisterAll'),
+    isRegistered: (accelerator) => ipcRenderer.invoke('mantis:shortcuts:isRegistered', accelerator),
+    onTrigger: (callback) => subscribe('mantis:shortcuts:trigger', callback),
+  }),
   notifications: Object.freeze({
     isSupported: () => ipcRenderer.invoke('mantis:notifications:isSupported'),
     show: (options) => ipcRenderer.invoke('mantis:notifications:show', options),
@@ -79,6 +103,7 @@ contextBridge.exposeInMainWorld('mantis', Object.freeze({
   }),
   tray: Object.freeze({
     setTooltip: (tooltip) => ipcRenderer.invoke('mantis:tray:setTooltip', tooltip),
+    setMenu: (items) => ipcRenderer.invoke('mantis:tray:setMenu', items),
     onClick: (callback) => subscribe('mantis:tray:click', callback),
     onMenuClick: (callback) => subscribe('mantis:tray:menu-click', callback),
   }),

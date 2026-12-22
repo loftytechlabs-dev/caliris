@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Node.js-22.12%2B-3ddc97?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.12+" />
   <img src="https://img.shields.io/badge/Electron-45.8.2-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.8.2" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-1f2937?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Tests-25%20passing-3ddc97?style=flat-square" alt="25 passing tests" />
+  <img src="https://img.shields.io/badge/Tests-28%20passing-3ddc97?style=flat-square" alt="28 passing tests" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
@@ -82,10 +82,10 @@ mantis build ./my-app --installer
 flowchart LR
   P["Your Web / Full-Stack Project"] --> C{"Mantis CLI"}
   C -->|"Static / Vite / Next / Astro"| S["app://mantis/ inside app.asar<br/>(Persistent localStorage & IndexedDB)"]
-  C -->|"Express / Fastify / Koa / Hono"| B["esbuild Bundle + Native Addons<br/>(app.asar.unpacked/backend)"]
-  B -->|"ELECTRON_RUN_AS_NODE=1"| G["127.0.0.1:$PORT + mantis-guard.cjs<br/>(Per-launch x-mantis-token + backend.log)"]
-  C -->|"mantis mobile / --mobile"| M["0.0.0.0:4173 + QR + WS/HMR Proxy<br/>(Phone Shim + Remote Console Logs)"]
-  S --> W["Hardened BrowserWindow<br/>(window.mantis Bridge)"]
+  C -->|"Node / Python / Binary Sidecar"| B["esbuild or Sidecar + Native Addons<br/>(app.asar.unpacked/backend)"]
+  B -->|"Localhost + Auth Token"| G["127.0.0.1:$PORT + mantis-guard.cjs<br/>($PORT env + backend.log)"]
+  C -->|"mantis mobile / --mobile"| M["0.0.0.0:4173 + QR + /__mantis Dashboard<br/>(WS/HMR Proxy + Live Phone Logs)"]
+  S --> W["Fused & Hardened BrowserWindow<br/>(window.mantis: db, secureStore, fs, shortcuts)"]
   G --> W
 ```
 
@@ -93,27 +93,34 @@ flowchart LR
 
 ## Benchmarks
 
-Measured on **macOS (`x64`)**, **Intel Core i7-9750H (2.60 GHz)**, **16 GB RAM**, **Node v25.9.0**, **Electron 45.8.2** (with the prebuilt Electron binary cached locally and default `locales: ["en"]` pruning enabled):
+Measured cleanly after a full cache wipe (with prebuilt Electron binary cached locally and default `locales: ["en"]` pruning + `@electron/fuses` enabled) on **macOS (`x64`)**, **Intel Core i7-9750H (2.60 GHz)**, **16 GB RAM**, **Node v25.9.0**, **Electron 45.8.2**:
 
-| Example | Stack | Build Time | `.app` Size (`du -sh`) | Installer / Backend Bundle | Cold → Warm Launch |
+| Target | Stack | Build Time | `.app` Size (`du -sh`) | Installer / Backend Bundle | Cold → Warm Launch |
 |---|---|---:|---:|---|---:|
-| [examples/plain](examples/plain) | Static HTML/CSS/JS | `4.63s` | `258M` | — (`app.asar` + `app://mantis`) | `5.45s` → `1.43s` |
-| [examples/react-vite](examples/react-vite) | React 19 + Vite 7 | `6.37s` | `259M` | — (includes `801ms` `vite build`) | `6.85s` → `1.33s` |
-| [examples/express](examples/express) | Express 5 server | `5.12s` | `260M` | `mantis-server.cjs`: `1.14 MB` (vs `3.9M` `node_modules`) | `6.11s` → `2.25s` |
-| [examples/notes](examples/notes) | Full-stack Notes + DMG | `17.12s` | `260M` | `.dmg`: `132.1 MB`; `mantis-server.cjs`: `1.15 MB` (vs `3.9M` `node_modules`) | `6.02s` → `1.94s` |
+| [examples/plain](examples/plain) | Static HTML/CSS/JS | `5.94s` | `259M` | — (`app.asar` + `app://mantis`) | `5.10s` → `1.07s` |
+| [examples/react-vite](examples/react-vite) | React 19 + Vite 7 | `6.65s` | `260M` | — (includes `844ms` `vite build`) | `4.32s` → `0.92s` |
+| [examples/express](examples/express) | Express 5 server | `4.91s` | `261M` | `mantis-server.cjs`: `1.14 MB` (vs `3.9M` `node_modules`) | `4.19s` → `1.08s` |
+| [examples/notes](examples/notes) | Full-stack Notes + DMG | `15.40s` | `261M` | `.dmg`: `132.4 MB`; `mantis-server.cjs`: `1.15 MB` (vs `3.9M` `node_modules`) | `4.59s` → `0.89s` |
+| `mantis create --template python` | Python HTTP Sidecar (`backend.command`) | `4.80s` | `259M` | `python3 server.py --port $PORT` | `5.00s` → `1.30s` |
 
-- **Highlights:**
-  - **Locale pruning** trims unused `.lproj`/`.pak` files by default (`locales: ["en"]`), reducing uncompressed `.app` size from `~268–269M` down to `258–260M` and compressed `.dmg` down to `132.1 MB`.
-  - **Backend bundling** shrinks Express dependencies from `3.9M` `node_modules` into a single `1.14–1.15 MB` `mantis-server.cjs` while keeping any native `.node` addons unpacked in `app.asar.unpacked/backend`.
-  - **Automated test suite (`npm test`):** **25/25 tests** run in `~3.6s`.
+- **Runtime & Storage Benchmarks (inside Electron 45):**
+  - **Built-in SQLite (`window.mantis.db`, `node:sqlite` + WAL):** `500`-row parameterized `transaction()` in **`7.4ms`**; `100`-row parameterized `query()` over IPC in **`134.3ms`**.
+  - **Encrypted Keychain (`window.mantis.secureStore`, `safeStorage`):** encrypt + persist + decrypt roundtrip in **`68.3ms`**.
+- **Size & Security Highlights:**
+  - **Locale pruning** trims unused `.lproj`/`.pak` locales by default (`locales: ["en"]`), keeping packaged macOS `.app` bundles at `259–261M` and `.dmg` installers at `132.4 MB`.
+  - **Backend bundling** compacts Express dependencies from `3.9M` `node_modules` into a single `1.14–1.15 MB` `mantis-server.cjs` while unpacking native `.node` addons in `app.asar.unpacked/backend`.
+  - **Security fuses (`@electron/fuses`):** Verified on every built `.app` — `EnableCookieEncryption`, `EnableEmbeddedAsarIntegrityValidation`, and `OnlyLoadAppFromAsar` enabled; `EnableNodeOptionsEnvironmentVariable` and `EnableNodeCliInspectArguments` disabled; `RunAsNode` disabled for frontend-only and sidecar apps (enabled only for Node `backend.entry` workers).
+  - **Automated verification:** **28/28 unit/CLI tests** (`npm test` in `~3.8s`) + packaged smoke tests across all examples (`scripts/ci-smoke.cjs`) pass.
 
 ---
 
 ## Commands
 
 ```sh
+mantis create <dir> [--template plain|react-vite|express-sqlite|python] [--force]
+                                                # Scaffold a starter app (TS/JSON config, Express/SQLite, or Python)
 mantis dev [dir] [--url <url>] [--devtools] [--mobile] [--port <port>] [--tunnel] [--no-desktop]
-                                                # Run live Chromium desktop dev mode (+ optional phone LAN forwarding)
+                                                # Run live Chromium desktop dev mode (+ optional phone LAN forwarding & /__mantis dashboard)
 mantis mobile [dir] [--port <port>] [--tunnel] [--url <url>] [--desktop]
                                                 # Forward the app over LAN with QR code to view on your phone
 mantis build [dir] [--out <dir>] [--platform <os>] [--arch <arch>] [--installer]
@@ -138,15 +145,16 @@ mantis init-ci [dir]                            # Create .github/workflows/manti
 - **Plain HTML/CSS/JS:** Only `index.html` is required (no `package.json` needed). Served from a fixed `app://mantis/` origin inside `app.asar` so `localStorage`, `IndexedDB`, and cookies persist across launches. See [examples/plain](examples/plain).
 - **Frontend Frameworks:** Auto-detects Vite, React, Vue, SvelteKit, Remix, React Router (`:5173`), Astro (`:4321`), and Next.js (`:3000`); any other bundler works via `buildCommand`, `devCommand`, and `frontendDist`. See [examples/react-vite](examples/react-vite).
 - **Full-Stack Node.js:** Auto-detects **Express**, **Fastify**, **Koa**, **Hono**, and **Next.js `output: "standalone"`**, or any custom Node server via `backend.entry` (CJS, ESM with top-level `await`, or TypeScript). Supports hybrid frontend dev server + Node backend in `mantis dev` and `mantis mobile` (auto-switching `backend.port` if busy). See [examples/express](examples/express) and [examples/notes](examples/notes).
+- **Non-Node Backends / Sidecars (Python, Go, Rust, Binaries):** Run any non-Node server via `backend.command` (e.g. `["python3", "server.py", "--port", "$PORT"]`). Mantis injects `$PORT`, `$HOST`, and `MANTIS_AUTH_TOKEN`, logs stdout/stderr, auto-reloads on file changes in `mantis dev`, and proxies through `mantis mobile`.
 - **Databases:**
-  - **Local SQL:** Electron 45's embedded Node includes built-in **`node:sqlite` (`DatabaseSync`)** with zero native build steps. `better-sqlite3`, `sqlite3`, `@libsql/client`, and `sql.js` also work (native `.node` binaries stay unpacked in `app.asar.unpacked/backend`).
-  - **Remote / Cloud DBs:** Use `pg`, `mysql2`, `mongodb`, `ioredis`, `@supabase/supabase-js`, Prisma, or Drizzle in your Node backend (or hosted REST/SDKs from the frontend with `allowedOrigins`).
-  - **Built-in No-Backend Storage:** `IndexedDB`, `window.mantis.store`, and `window.mantis.fs`.
+  - **Built-in Zero-Config SQLite (`window.mantis.db`):** Powered directly by Electron 45's built-in `node:sqlite` (`DatabaseSync`) with WAL mode, foreign keys, and parameterized queries/transactions stored in `userData/databases/*.db` — zero native builds, zero Express required, works even across OS builds.
+  - **Backend SQL & Remote DBs:** `node:sqlite`, `better-sqlite3`, `@libsql/client`, `pg`, `mysql2`, `mongodb`, Prisma, or Drizzle work cleanly in Node/sidecar backends.
+  - **Encrypted Secrets (`window.mantis.secureStore`):** OS keychain / DPAPI / libsecret encrypted secret storage backed by Electron `safeStorage`.
 
 ### Current Limitations
-- **Cross-OS native addons & installers:** Packaging with `--platform`/`--arch` works across OSes for pure-JS apps, while native `.node` addons and OS-native installers (`.dmg` on macOS, NSIS `.exe` on Windows, `.deb` on Linux) require building on the matching target OS. Use `mantis init-ci` to build all three via GitHub Actions.
+- **Cross-OS native addons & installers:** Packaging with `--platform`/`--arch` works across OSes for pure-JS apps, while native `.node` addons and OS-native installers (`.dmg` on macOS, NSIS `.exe` on Windows, `.deb` on Linux) require building on the matching target OS. Use `mantis init-ci` to build all three via GitHub Actions. When building installers with `updater` configured, Mantis also generates `latest-mac.yml`, `latest.yml`, or `latest-linux.yml` with SHA-512 checksums.
 - **Verification status:** Built and runtime-tested on **macOS (`x64`)**; Windows NSIS and Linux `.deb`/headless runtime behavior are wired in CI ([.github/workflows/build-examples.yml](.github/workflows/build-examples.yml)) and need matrix verification ([RELEASE.md](RELEASE.md)).
-- **Not yet supported:** Non-Node backends (Python/Go/Rust), bundled external DB server daemons (Postgres/MySQL/MongoDB), and multiple simultaneous backend processes.
+- **Not yet supported:** Bundled external DB server daemons (Postgres/MySQL/MongoDB) and multiple simultaneous backend processes.
 
 ---
 
@@ -165,27 +173,30 @@ mantis init-ci [dir]                            # Create .github/workflows/manti
 
 ## Desktop Bridge (`window.mantis`)
 
-Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: false`, default-deny web/device permissions (opt-in via `permissions`), origin-checked IPC restricted to your app's own local origin, and a navigation guard locked to your app origin plus any configured `allowedOrigins` (with optional sandboxed `allowPopups: true` for OAuth flows). External links open in the user's default browser. Window size/position is remembered across launches (`window-state.json`), native right-click context menus are wired automatically, and macOS configures standard `appMenu`, `editMenu`, and `windowMenu` entries.
+Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: false`, Electron security fuses (`EnableCookieEncryption`, `EnableEmbeddedAsarIntegrityValidation`, `OnlyLoadAppFromAsar`, `EnableNodeOptionsEnvironmentVariable=false`, `EnableNodeCliInspectArguments=false`), default-deny web/device permissions (opt-in via `permissions`), origin-checked IPC restricted to your app's own local origin, and a navigation guard locked to your app origin plus any configured `allowedOrigins` (with optional sandboxed `allowPopups: true` for OAuth flows). External links open in the user's default browser. Window size/position is remembered across launches (`window-state.json`), native right-click context menus are wired automatically, and macOS configures standard `appMenu`, `editMenu`, and `windowMenu` entries.
 
-TypeScript declarations are included at [types/mantis.d.ts](types/mantis.d.ts) (`mantis-desktop/types`) and scaffolded automatically by `mantis init`.
+TypeScript declarations and `defineConfig` typing are included at [types/mantis.d.ts](types/mantis.d.ts) (`mantis-desktop/types`) for both `window.mantis` and `mantis.config.ts` (Mantis supports `.json`, `.ts`, `.mts`, `.mjs`, `.cjs`, and `.js` config files).
 
-- **App & Deep Links (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `quit()`
-- **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
+- **App & Deep Links (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `setBadgeCount(n)`, `quit()`
+- **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `setProgressBar(progress)`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
 - **Multi-Window (`window.mantis.windows`):** `open(options)`, `list()`, `focus(id)`, `close(id)`, `send(targetId, channel, payload)`, `onMessage(cb)` *(shares `window.mantis` across same-origin secondary windows and supports `'main'`, `<id>`, or `'all'` messaging)*
+- **SQLite Database (`window.mantis.db`):** `exec(sql, dbName?)`, `query(sql, params?, dbName?)`, `get(sql, params?, dbName?)`, `run(sql, params?, dbName?)`, `transaction(statements, dbName?)` *(powered by Electron 45 `node:sqlite`, WAL mode, `ATTACH DATABASE` blocked)*
+- **Encrypted Keychain (`window.mantis.secureStore`):** `isAvailable()`, `get(key)`, `set(key, value)`, `delete(key)`, `keys()`, `clear()` *(uses Electron `safeStorage` OS encryption)*
+- **Global Shortcuts (`window.mantis.shortcuts`):** `register(accelerator, id?)`, `unregister(accelerator)`, `unregisterAll()`, `isRegistered(accelerator)`, `onTrigger(cb)`
 - **Dialogs (`window.mantis.dialog`):** `openFile(options)`, `saveFile(options)`, `message(options)`
 - **Scoped File System (`window.mantis.fs`):** `userDataPath()`, `exists(path)`, `readText(path)`, `writeText(path, content)`, `readBytes(path)`, `writeBytes(path, data)`, `remove(path)`, `list(dirPath)` *(relative paths are jailed to `userData/files`; absolute paths require prior consent via `dialog.openFile` or `dialog.saveFile`)*
 - **Notifications (`window.mantis.notifications`):** `isSupported()`, `show({ title, body, subtitle, silent })`, `onClick(cb)`
 - **Clipboard (`window.mantis.clipboard`):** `readText()`, `writeText(text)`
 - **Shell (`window.mantis.shell`):** `openExternal(url)` (`http`/`https` only)
 - **Persistent KV Store (`window.mantis.store`):** `get(key)`, `set(key, value)`, `delete(key)`, `clear()`, `keys()`, `all()` (stored atomically in `userData/mantis-store.json`)
-- **Tray (`window.mantis.tray`):** `setTooltip(tooltip)`, `onClick(cb)`, `onMenuClick(cb)`
+- **Tray (`window.mantis.tray`):** `setTooltip(tooltip)`, `setMenu(items)`, `onClick(cb)`, `onMenuClick(cb)`
 - **Auto-Updater (`window.mantis.updater`):** `check()`, `download()`, `install()`, `openDownload()`, `onAvailable(cb)`, `onNotAvailable(cb)`, `onProgress(cb)`, `onDownloaded(cb)`, `onError(cb)` *(uses `electron-updater` in packaged apps with graceful release-API fallback)*
 
 ---
 
-## Configuration (`mantis.config.json`)
+## Configuration (`mantis.config.json` / `mantis.config.ts`)
 
-Most projects need zero configuration. Run `mantis init` or add `mantis.config.json` to customize metadata, icons (`.png` or `.svg`), window chrome, splash, tray, deep links, updater, locales, signing, permissions, Electron hooks, or backend settings (validated against [schemas/mantis.config.schema.json](schemas/mantis.config.schema.json)):
+Most projects need zero configuration. Run `mantis init`, `mantis create`, or add `mantis.config.json` / `mantis.config.ts` (using `defineConfig` from `mantis-desktop`) — Mantis also loads `.mts`, `.mjs`, `.cjs`, and `.js` configs (validated against [schemas/mantis.config.schema.json](schemas/mantis.config.schema.json)):
 
 ```json
 {
@@ -259,6 +270,7 @@ Most projects need zero configuration. Run `mantis init` or add `mantis.config.j
     "bundle": true,
     "format": "cjs",
     "port": 3000,
+    "watch": true,
     "auth": true
   },
   "allowedOrigins": ["https://api.example.com"],
@@ -271,6 +283,6 @@ Most projects need zero configuration. Run `mantis init` or add `mantis.config.j
 }
 ```
 
-*(Set `"backend": false` to skip backend auto-detection in hybrid projects. If `backend.port` is busy in `mantis dev`, Mantis automatically switches to an available free port.)*
+*(Or use `"backend": { "command": ["python3", "server.py", "--port", "$PORT"] }` for Python/Go/Rust/binary sidecars, or `"backend": false` to skip backend auto-detection. If `backend.port` is busy in `mantis dev`, Mantis automatically switches to an available free port.)*
 
 See [RELEASE.md](RELEASE.md) for signing, notarization, and release verification gates before distributing apps publicly.

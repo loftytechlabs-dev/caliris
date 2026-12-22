@@ -1,6 +1,6 @@
 {
   "name": "mantis-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-boilerplate CLI to turn web and full-stack Node.js projects into Chromium desktop apps with mobile LAN/QR preview",
   "keywords": [
     "electron",
@@ -31,7 +31,8 @@
   "exports": {
     ".": {
       "types": "./types/mantis.d.ts",
-      "require": "./src/mantis.cjs"
+      "require": "./src/mantis.cjs",
+      "default": "./src/mantis.cjs"
     },
     "./types": {
       "types": "./types/mantis.d.ts"
@@ -59,6 +60,7 @@
     "node": ">=22.12.0"
   },
   "dependencies": {
+    "@electron/fuses": "^2.1.3",
     "@electron/packager": "^20.3.1",
     "@resvg/resvg-js": "^2.6.2",
     "electron": "^45.8.2",

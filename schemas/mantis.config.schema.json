@@ -128,13 +128,23 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["entry"],
+          "oneOf": [
+            { "required": ["entry"] },
+            { "required": ["command"] }
+          ],
           "properties": {
             "entry": { "type": "string", "minLength": 1 },
+            "command": {
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+              ]
+            },
             "assets": { "type": "array", "items": { "type": "string" } },
             "bundle": { "type": "boolean" },
             "format": { "enum": ["cjs", "esm"] },
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "watch": { "type": "boolean" },
             "auth": { "type": "boolean" }
           }
         }

@@ -10,6 +10,8 @@ const path = require('node:path');
 const tls = require('node:tls');
 const { spawn } = require('node:child_process');
 const qrcode = require('qrcode-terminal');
+const QRCode = require('qrcode-terminal/vendor/QRCode');
+const QRErrorCorrectLevel = require('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -483,14 +485,68 @@ async function serveStaticRequest(req, res, rootDir) {
 async function startMobileForwarder(prepared, options = {}) {
   const sseClients = new Set();
   const watchers = [];
+  const recentLogs = [];
+  const MAX_LOGS = 100;
   let backendChild = null;
   let tunnel = null;
   let backendOrigin = options.backendPort ? `http://127.0.0.1:${options.backendPort}` : null;
+  let boundPort = 0;
+
+  const escapeHtml = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+  const buildQrSvg = (text) => {
+    try {
+      const qr = new QRCode(-1, QRErrorCorrectLevel.M);
+      qr.addData(text);
+      qr.make();
+      const count = qr.getModuleCount();
+      const pad = 2;
+      const size = count + pad * 2;
+      const rects = [];
+      for (let r = 0; r < count; r += 1) {
+        for (let c = 0; c < count; c += 1) {
+          if (qr.isDark(r, c)) {
+            rects.push(`<rect x="${c + pad}" y="${r + pad}" width="1" height="1"/>`);
+          }
+        }
+      }
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="180" height="180" style="background:#fff;border-radius:10px"><g fill="#0f172a">${rects.join('')}</g></svg>`;
+    } catch {
+      return '';
+    }
+  };
 
   const broadcastReload = () => {
     for (const client of sseClients) {
       try { client.write('data: reload\n\n'); } catch {}
     }
+  };
+
+  const broadcastLog = (entry) => {
+    recentLogs.push(entry);
+    if (recentLogs.length > MAX_LOGS) recentLogs.shift();
+    const payload = JSON.stringify(entry);
+    for (const client of sseClients) {
+      try { client.write(`event: log\ndata: ${payload}\n\n`); } catch {}
+    }
+  };
+
+  const resolveSidecarArgs = (commandSpec, backendDir, port) => {
+    const tokens = Array.isArray(commandSpec)
+      ? commandSpec.map(String)
+      : String(commandSpec).trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((t) => t.replace(/^["']|["']$/g, '')) || [];
+    const expanded = tokens.map((tok) => tok
+      .replace(/\$\{?PORT\}?/g, String(port))
+      .replace(/\$\{?HOST\}?/g, '127.0.0.1'));
+    let cmd = expanded[0];
+    if (cmd && (cmd.startsWith('./') || cmd.startsWith('../'))) {
+      cmd = path.resolve(backendDir, cmd);
+    }
+    return { cmd, args: expanded.slice(1) };
   };
 
   const stopBackend = () => new Promise((resolve) => {
@@ -513,15 +569,26 @@ async function startMobileForwarder(prepared, options = {}) {
   const startStandaloneBackend = async () => {
     const backendDir = path.join(prepared.generated, 'backend');
     const runtimeJson = JSON.parse(await fsp.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
-    const entryFile = path.join(backendDir, runtimeJson.backend.entry);
     const port = options.backendPort;
     backendOrigin = `http://127.0.0.1:${port}`;
-    const child = spawn(options.electronBin, [entryFile], {
-      cwd: backendDir,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOST: '127.0.0.1', PORT: String(port) },
-      stdio: 'inherit',
-      shell: false,
-    });
+    let child;
+    if (runtimeJson.backend?.command) {
+      const { cmd, args } = resolveSidecarArgs(runtimeJson.backend.command, backendDir, port);
+      child = spawn(cmd, args, {
+        cwd: backendDir,
+        env: { ...process.env, HOST: '127.0.0.1', PORT: String(port) },
+        stdio: 'inherit',
+        shell: false,
+      });
+    } else {
+      const entryFile = path.join(backendDir, runtimeJson.backend.entry);
+      child = spawn(options.electronBin, [entryFile], {
+        cwd: backendDir,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOST: '127.0.0.1', PORT: String(port) },
+        stdio: 'inherit',
+        shell: false,
+      });
+    }
     backendChild = child;
     await waitForPort(port, child);
   };
@@ -570,6 +637,84 @@ async function startMobileForwarder(prepared, options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (req.url === '/__mantis' || req.url === '/__mantis/') {
+        const lanUrlsNow = getLanAddresses().map((ip) => `http://${ip}:${boundPort}`);
+        const qrTarget = tunnel?.url || lanUrlsNow[0] || `http://127.0.0.1:${boundPort}`;
+        const qrSvg = buildQrSvg(qrTarget);
+        const urlsHtml = [
+          `<li><strong>Local:</strong> <code>http://127.0.0.1:${boundPort}</code></li>`,
+          ...lanUrlsNow.map((u) => `<li><strong>LAN:</strong> <a href="${escapeHtml(u)}">${escapeHtml(u)}</a></li>`),
+          ...(tunnel?.url ? [`<li><strong>Tunnel:</strong> <a href="${escapeHtml(tunnel.url)}">${escapeHtml(tunnel.url)}</a></li>`] : []),
+        ].join('');
+        const initialLogsJson = JSON.stringify(recentLogs).replace(/</g, '\\u003c');
+        const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mantis Dev Dashboard - ${escapeHtml(prepared.name)}</title>
+  <style>
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; padding: 1.5rem; }
+    .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 1rem; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 1.25rem; }
+    .top { display: flex; gap: 1.5rem; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.25rem; }
+    a { color: #38bdf8; }
+    button { background: #38bdf8; color: #0f172a; border: 0; padding: 0.55rem 1rem; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    pre { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 0.85rem; height: 280px; overflow: auto; font-size: 12px; line-height: 1.45; margin: 0; }
+    .err { color: #f87171; } .warn { color: #fbbf24; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card top">
+      <div>
+        <h1>Mantis Dev Dashboard &middot; ${escapeHtml(prepared.name)} v${escapeHtml(prepared.version)}</h1>
+        <ul>${urlsHtml}</ul>
+        <button id="reload-btn">Trigger Phone Reload</button>
+      </div>
+      <div>${qrSvg}</div>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0;font-size:1rem">Live Phone &amp; Console Logs</h2>
+      <pre id="logs"></pre>
+    </div>
+  </div>
+  <script>
+    const logsEl = document.getElementById('logs');
+    function appendLog(entry) {
+      const span = document.createElement('div');
+      span.className = entry.level === 'error' ? 'err' : entry.level === 'warn' ? 'warn' : '';
+      span.textContent = '[' + (entry.ts || '') + '] ' + entry.line;
+      logsEl.appendChild(span);
+      logsEl.scrollTop = logsEl.scrollHeight;
+    }
+    (${initialLogsJson}).forEach(appendLog);
+    const es = new EventSource('/__mantis/events');
+    es.addEventListener('log', (ev) => {
+      try { appendLog(JSON.parse(ev.data)); } catch {}
+    });
+    document.getElementById('reload-btn').addEventListener('click', () => {
+      fetch('/__mantis/reload', { method: 'POST' });
+    });
+  </script>
+</body>
+</html>`;
+        const buf = Buffer.from(html, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': String(buf.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
+        return;
+      }
+      if (req.url === '/__mantis/reload' && req.method === 'POST') {
+        broadcastReload();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+        return;
+      }
       if (req.url === '/__mantis/mobile.js') {
         const buf = Buffer.from(clientScript, 'utf8');
         res.writeHead(200, {
@@ -604,6 +749,7 @@ async function startMobileForwarder(prepared, options = {}) {
             const lvl = ['log', 'info', 'warn', 'error'].includes(payload.level) ? payload.level : 'log';
             const msg = Array.isArray(payload.args) ? payload.args.join(' ') : String(payload.args || '');
             const line = `[phone:${lvl}] ${msg}`;
+            broadcastLog({ ts: new Date().toISOString().slice(11, 19), level: lvl, line });
             if (lvl === 'error' || lvl === 'warn') console.error(line);
             else console.log(line);
           } catch {}
@@ -643,7 +789,7 @@ async function startMobileForwarder(prepared, options = {}) {
   });
 
   const preferredPort = options.port || 4173;
-  const boundPort = await bindServer(server, preferredPort);
+  boundPort = await bindServer(server, preferredPort);
   if (options.port && boundPort !== options.port) {
     console.log(`Mantis Mobile: port ${options.port} is in use; using port ${boundPort}`);
   }
@@ -651,7 +797,8 @@ async function startMobileForwarder(prepared, options = {}) {
   const lanIps = getLanAddresses();
   const lanUrls = lanIps.map((ip) => `http://${ip}:${boundPort}`);
   console.log(`\nMantis Mobile forwarding active:`);
-  console.log(`  Local:   http://127.0.0.1:${boundPort}`);
+  console.log(`  Local:     http://127.0.0.1:${boundPort}`);
+  console.log(`  Dashboard: http://127.0.0.1:${boundPort}/__mantis`);
   for (const url of lanUrls) {
     console.log(`  Network: ${url}`);
   }

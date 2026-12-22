@@ -100,6 +100,113 @@ export interface MantisWindowSummary {
   focused: boolean;
 }
 
+export interface MantisDbRunResult {
+  changes: number;
+  lastInsertRowid: number | string;
+}
+
+export interface MantisDbStatement {
+  sql: string;
+  params?: unknown[] | Record<string, unknown>;
+}
+
+export interface MantisShortcutEvent {
+  accelerator: string;
+  id: string;
+}
+
+export interface MantisTrayMenuItem {
+  type?: 'normal' | 'separator' | 'checkbox' | 'radio' | 'submenu';
+  label?: string;
+  action?: 'toggle' | 'show' | 'hide' | 'quit' | 'event';
+  id?: string;
+  accelerator?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  submenu?: MantisTrayMenuItem[];
+}
+
+export interface MantisConfig {
+  $schema?: string;
+  name?: string;
+  version?: string;
+  identifier?: string;
+  icon?: string;
+  frontendDist?: string;
+  buildCommand?: string[];
+  devCommand?: string[];
+  devUrl?: string;
+  singleInstance?: boolean;
+  protocol?: string;
+  installer?: boolean;
+  allowedOrigins?: string[];
+  splash?: boolean | {
+    title?: string;
+    message?: string;
+    backgroundColor?: string;
+    color?: string;
+    delayMs?: number;
+  };
+  tray?: boolean | {
+    icon?: string;
+    tooltip?: string;
+    hideOnClose?: boolean;
+    menu?: MantisTrayMenuItem[];
+  };
+  updater?: {
+    github?: string;
+    url?: string;
+    autoCheck?: boolean;
+    autoDownload?: boolean;
+    autoInstallOnAppQuit?: boolean;
+  };
+  window?: {
+    title?: string;
+    width?: number;
+    height?: number;
+    minWidth?: number;
+    minHeight?: number;
+    maxWidth?: number;
+    maxHeight?: number;
+    resizable?: boolean;
+    fullscreen?: boolean;
+    decorations?: boolean;
+    center?: boolean;
+    alwaysOnTop?: boolean;
+    rememberState?: boolean;
+    backgroundColor?: string;
+    titleBarStyle?: 'default' | 'hidden' | 'hiddenInset' | 'customButtonsOnHover';
+    titleBarOverlay?: boolean | { color?: string; symbolColor?: string; height?: number };
+    vibrancy?: string;
+    backgroundMaterial?: 'auto' | 'none' | 'mica' | 'acrylic' | 'tabbed';
+  };
+  backend?: false | {
+    entry?: string;
+    command?: string | string[];
+    assets?: string[];
+    bundle?: boolean;
+    format?: 'cjs' | 'esm';
+    port?: number;
+    watch?: boolean;
+    auth?: boolean;
+  };
+  locales?: '*' | string[];
+  signing?: boolean | {
+    enabled?: boolean;
+    identity?: string;
+    entitlements?: string;
+    hardenedRuntime?: boolean;
+  };
+  allowPopups?: boolean;
+  permissions?: string[];
+  electron?: {
+    main?: string;
+    preload?: string;
+  };
+}
+
+export declare function defineConfig(config: MantisConfig): MantisConfig;
+
 export interface MantisBridge {
   readonly isMantis: true;
   readonly engine: 'chromium';
@@ -107,6 +214,7 @@ export interface MantisBridge {
     info(): Promise<MantisAppInfo>;
     getLaunchUrl(): Promise<string | null>;
     onOpenUrl(callback: (url: string) => void): Unsubscribe;
+    setBadgeCount(count: number): Promise<boolean>;
     quit(): Promise<void>;
   };
   readonly window: {
@@ -120,6 +228,7 @@ export interface MantisBridge {
     isMaximized(): Promise<boolean>;
     isFocused(): Promise<boolean>;
     isFullscreen(): Promise<boolean>;
+    setProgressBar(progress: number): Promise<boolean>;
     onFocus(callback: (payload: { focused: boolean }) => void): Unsubscribe;
     onBlur(callback: (payload: { focused: boolean }) => void): Unsubscribe;
     onMaximizeChange(callback: (payload: { maximized: boolean }) => void): Unsubscribe;
@@ -153,6 +262,28 @@ export interface MantisBridge {
     keys(): Promise<string[]>;
     all(): Promise<Record<string, unknown>>;
   };
+  readonly secureStore: {
+    isAvailable(): Promise<boolean>;
+    get(key: string): Promise<string | null>;
+    set(key: string, value: string): Promise<boolean>;
+    delete(key: string): Promise<boolean>;
+    keys(): Promise<string[]>;
+    clear(): Promise<boolean>;
+  };
+  readonly db: {
+    query<T = Record<string, unknown>>(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<T[]>;
+    get<T = Record<string, unknown>>(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<T | null>;
+    run(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<MantisDbRunResult>;
+    exec(sql: string, dbName?: string): Promise<boolean>;
+    transaction(statements: MantisDbStatement[], dbName?: string): Promise<MantisDbRunResult[]>;
+  };
+  readonly shortcuts: {
+    register(accelerator: string, id?: string): Promise<boolean>;
+    unregister(accelerator: string): Promise<boolean>;
+    unregisterAll(): Promise<boolean>;
+    isRegistered(accelerator: string): Promise<boolean>;
+    onTrigger(callback: (event: MantisShortcutEvent) => void): Unsubscribe;
+  };
   readonly notifications: {
     isSupported(): Promise<boolean>;
     show(options: MantisNotificationOptions): Promise<MantisNotificationResult>;
@@ -170,6 +301,7 @@ export interface MantisBridge {
   };
   readonly tray: {
     setTooltip(tooltip: string): Promise<boolean>;
+    setMenu(items: MantisTrayMenuItem[]): Promise<boolean>;
     onClick(callback: (payload: Record<string, never>) => void): Unsubscribe;
     onMenuClick(callback: (payload: { id: string; label: string }) => void): Unsubscribe;
   };

@@ -11,11 +11,13 @@ const {
   BrowserWindow,
   clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
   Notification,
   protocol,
+  safeStorage,
   screen,
   session,
   shell,
@@ -83,6 +85,8 @@ let tray = null;
 let appOrigin = null;
 let isQuitting = false;
 let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+const registeredShortcuts = new Map();
+const openDatabases = new Map();
 let latestUpdateInfo = null;
 let autoUpdaterInstance = null;
 let updateDownloaded = false;
@@ -464,10 +468,56 @@ function closeBackendLogStream() {
   backendLogStream = null;
 }
 
+function tokenizeCommand(command) {
+  if (Array.isArray(command)) {
+    return command.map((part) => String(part)).filter(Boolean);
+  }
+  const tokens = [];
+  const str = String(command || '').trim();
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === '\\' && quote === '"' && i + 1 < str.length) {
+        i += 1;
+        current += str[i];
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function resolveSidecarCommand(commandSpec, backendDir, vars) {
+  const rawTokens = tokenizeCommand(commandSpec);
+  if (!rawTokens.length) {
+    throw new Error('backend.command cannot be empty.');
+  }
+  const expanded = rawTokens.map((tok) => tok
+    .replace(/\$\{?PORT\}?/g, String(vars.port))
+    .replace(/\$\{?HOST\}?/g, String(vars.host)));
+  let cmd = expanded[0];
+  if (cmd.startsWith('./') || cmd.startsWith('../')) {
+    cmd = path.resolve(backendDir, cmd);
+  }
+  return { cmd, args: expanded.slice(1) };
+}
+
 async function startBackend() {
   const backendDir = resolveBackendDir();
-  const entryFile = path.join(backendDir, runtime.backend.entry);
-  const guardFile = path.join(backendDir, 'mantis-guard.cjs');
   const devMode = isDevMode();
   const preferredPort = devMode ? (Number(process.env.MANTIS_BACKEND_PORT) || runtime.backend.port || 0) : 0;
   const port = await getFreePort(preferredPort);
@@ -475,21 +525,43 @@ async function startBackend() {
     appendBackendLog(`[mantis] Port ${preferredPort} is in use; switched to port ${port}`);
   }
   const token = crypto.randomBytes(24).toString('hex');
-  const useGuard = !devMode && runtime.backend.auth !== false && fs.existsSync(guardFile);
-  const args = useGuard ? ['-r', guardFile, entryFile] : [entryFile];
+  let child;
 
-  appendBackendLog(`[mantis] Starting backend (${runtime.backend.entry}) on 127.0.0.1:${port}`);
-  const child = spawn(process.execPath, args, {
-    cwd: backendDir,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      HOST: '127.0.0.1',
-      PORT: String(port),
-      MANTIS_AUTH_TOKEN: token,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  if (runtime.backend.command) {
+    const { cmd, args } = resolveSidecarCommand(runtime.backend.command, backendDir, {
+      port,
+      host: '127.0.0.1',
+    });
+    appendBackendLog(`[mantis] Starting backend sidecar (${cmd}) on 127.0.0.1:${port}`);
+    child = spawn(cmd, args, {
+      cwd: backendDir,
+      env: {
+        ...process.env,
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        MANTIS_AUTH_TOKEN: token,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } else {
+    const entryFile = path.join(backendDir, runtime.backend.entry);
+    const guardFile = path.join(backendDir, 'mantis-guard.cjs');
+    const useGuard = !devMode && runtime.backend.auth !== false && fs.existsSync(guardFile);
+    const args = useGuard ? ['-r', guardFile, entryFile] : [entryFile];
+
+    appendBackendLog(`[mantis] Starting backend (${runtime.backend.entry}) on 127.0.0.1:${port}`);
+    child = spawn(process.execPath, args, {
+      cwd: backendDir,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        MANTIS_AUTH_TOKEN: token,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
   backendChild = child;
   backendHost = `127.0.0.1:${port}`;
   backendOrigin = `http://${backendHost}`;
@@ -861,6 +933,67 @@ function setupDefaultMenu() {
   }
 }
 
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function hideMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+}
+
+function toggleMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isVisible()) hideMainWindow();
+  else showMainWindow();
+}
+
+function getDefaultTrayMenuTemplate() {
+  return [
+    { label: `Show / Hide ${runtime.name}`, click: toggleMainWindow },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
+  ];
+}
+
+function buildTrayMenuTemplate(items) {
+  if (!Array.isArray(items) || !items.length) {
+    return getDefaultTrayMenuTemplate();
+  }
+  return items.map((item) => {
+    if (!item || typeof item !== 'object') return { type: 'separator' };
+    if (item.type === 'separator') return { type: 'separator' };
+    const entry = {
+      label: String(item.label ?? ''),
+      enabled: item.enabled !== false,
+      ...(item.accelerator ? { accelerator: item.accelerator } : {}),
+    };
+    if (item.type === 'checkbox' || item.type === 'radio' || item.type === 'submenu') {
+      entry.type = item.type;
+      if (item.type === 'checkbox' || item.type === 'radio') {
+        entry.checked = Boolean(item.checked);
+      }
+    }
+    if (Array.isArray(item.submenu)) {
+      entry.submenu = buildTrayMenuTemplate(item.submenu);
+    } else if (item.action === 'toggle') entry.click = toggleMainWindow;
+    else if (item.action === 'show') entry.click = showMainWindow;
+    else if (item.action === 'hide') entry.click = hideMainWindow;
+    else if (item.action === 'quit') entry.click = () => { isQuitting = true; app.quit(); };
+    else {
+      entry.click = () => sendToMain('mantis:tray:menu-click', {
+        id: item.id || entry.label,
+        label: entry.label,
+        ...(entry.type === 'checkbox' || entry.type === 'radio' ? { checked: entry.checked } : {}),
+      });
+    }
+    return entry;
+  });
+}
+
 function setupTray() {
   if (!runtime.tray?.enabled) return;
   const iconFile = path.join(__dirname, runtime.tray.icon ? 'tray-icon.png' : 'icon.png');
@@ -871,53 +1004,107 @@ function setupTray() {
   }
   tray = new Tray(img);
   tray.setToolTip(runtime.tray.tooltip || runtime.name);
-  const showWindow = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  };
-  const hideWindow = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.hide();
-  };
-  const toggleWindow = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isVisible()) hideWindow();
-    else showWindow();
-  };
-  const buildTrayMenu = () => {
-    if (!Array.isArray(runtime.tray.menu) || !runtime.tray.menu.length) {
-      return [
-        { label: `Show / Hide ${runtime.name}`, click: toggleWindow },
-        { type: 'separator' },
-        { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
-      ];
-    }
-    return runtime.tray.menu.map((item) => {
-      if (item.type === 'separator') return { type: 'separator' };
-      const entry = {
-        label: item.label,
-        ...(item.accelerator ? { accelerator: item.accelerator } : {}),
-      };
-      if (item.action === 'toggle') entry.click = toggleWindow;
-      else if (item.action === 'show') entry.click = showWindow;
-      else if (item.action === 'hide') entry.click = hideWindow;
-      else if (item.action === 'quit') entry.click = () => { isQuitting = true; app.quit(); };
-      else {
-        entry.click = () => sendToMain('mantis:tray:menu-click', {
-          id: item.id || item.label,
-          label: item.label,
-        });
-      }
-      return entry;
-    });
-  };
-  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenu()));
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate(runtime.tray.menu)));
   tray.on('click', () => {
     sendToMain('mantis:tray:click', {});
-    toggleWindow();
+    toggleMainWindow();
   });
+}
+
+function secureStoreFilePath() {
+  return path.join(app.getPath('userData'), 'mantis-secure-store.json');
+}
+
+function readSecureStoreData() {
+  try {
+    const raw = fs.readFileSync(secureStoreFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (err) {
+    if (err?.code === 'ENOENT') return {};
+    throw err;
+  }
+}
+
+function writeSecureStoreData(data) {
+  const filePath = secureStoreFilePath();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+}
+
+function normalizeSecureKey(key) {
+  if (typeof key !== 'string' || !key.trim() || key.length > 256) {
+    throw new Error('Secure store key must be a non-empty string up to 256 characters.');
+  }
+  return key;
+}
+
+function assertValidDbName(dbName) {
+  const resolved = dbName === undefined || dbName === null || dbName === '' ? 'app' : String(dbName);
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(resolved)) {
+    throw new Error('Database name must match /^[a-zA-Z0-9_-]{1,64}$/.');
+  }
+  return resolved;
+}
+
+function assertSafeSql(sql) {
+  if (typeof sql !== 'string' || !sql.trim()) {
+    throw new Error('SQL statement must be a non-empty string.');
+  }
+  if (/\battach\s+database\b/i.test(sql) || /\bload_extension\s*\(/i.test(sql)) {
+    throw new Error('Disallowed SQLite statement (ATTACH DATABASE / load_extension is blocked).');
+  }
+}
+
+function getDatabase(dbName) {
+  const name = assertValidDbName(dbName);
+  if (openDatabases.has(name)) {
+    return openDatabases.get(name);
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const dbDir = path.join(app.getPath('userData'), 'databases');
+  fs.mkdirSync(dbDir, { recursive: true });
+  const dbPath = path.join(dbDir, `${name}.db`);
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  openDatabases.set(name, db);
+  return db;
+}
+
+function executeStatement(stmt, method, params) {
+  if (params === undefined || params === null) {
+    return stmt[method]();
+  }
+  if (Array.isArray(params)) {
+    return stmt[method](...params);
+  }
+  if (typeof params === 'object') {
+    return stmt[method](params);
+  }
+  return stmt[method](params);
+}
+
+function serializeRunResult(result) {
+  const rawId = result?.lastInsertRowid;
+  let lastInsertRowid = rawId ?? 0;
+  if (typeof rawId === 'bigint') {
+    lastInsertRowid = (rawId <= BigInt(Number.MAX_SAFE_INTEGER) && rawId >= BigInt(Number.MIN_SAFE_INTEGER))
+      ? Number(rawId)
+      : rawId.toString();
+  }
+  return {
+    changes: Number(result?.changes ?? 0),
+    lastInsertRowid,
+  };
+}
+
+function closeAllDatabases() {
+  for (const db of openDatabases.values()) {
+    try { db.close(); } catch {}
+  }
+  openDatabases.clear();
 }
 
 function userDataFilesRoot() {
@@ -1404,6 +1591,170 @@ function registerIpc() {
     return true;
   });
 
+  ipcMain.handle('mantis:tray:setMenu', (event, items) => {
+    assertTrusted(event);
+    if (!tray) return false;
+    tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate(items)));
+    return true;
+  });
+
+  ipcMain.handle('mantis:app:setBadgeCount', (event, count) => {
+    assertTrusted(event);
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    return app.setBadgeCount(n);
+  });
+
+  ipcMain.handle('mantis:window:setProgressBar', (event, progress) => {
+    assertTrusted(event);
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!win || win.isDestroyed()) return false;
+    const value = progress === null || progress === undefined ? -1 : Number(progress);
+    win.setProgressBar(Number.isFinite(value) ? value : -1);
+    return true;
+  });
+
+  ipcMain.handle('mantis:secureStore:isAvailable', (event) => {
+    assertTrusted(event);
+    return safeStorage.isEncryptionAvailable();
+  });
+
+  ipcMain.handle('mantis:secureStore:get', (event, key) => {
+    assertTrusted(event);
+    const safeKey = normalizeSecureKey(key);
+    const store = readSecureStoreData();
+    if (!Object.prototype.hasOwnProperty.call(store, safeKey)) return null;
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('OS secure storage encryption is not available in this environment.');
+    }
+    return safeStorage.decryptString(Buffer.from(store[safeKey], 'base64'));
+  });
+
+  ipcMain.handle('mantis:secureStore:set', (event, key, value) => {
+    assertTrusted(event);
+    const safeKey = normalizeSecureKey(key);
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('OS secure storage encryption is not available in this environment.');
+    }
+    const encrypted = safeStorage.encryptString(String(value ?? ''));
+    const store = readSecureStoreData();
+    store[safeKey] = encrypted.toString('base64');
+    writeSecureStoreData(store);
+    return true;
+  });
+
+  ipcMain.handle('mantis:secureStore:delete', (event, key) => {
+    assertTrusted(event);
+    const safeKey = normalizeSecureKey(key);
+    const store = readSecureStoreData();
+    if (!Object.prototype.hasOwnProperty.call(store, safeKey)) return false;
+    delete store[safeKey];
+    writeSecureStoreData(store);
+    return true;
+  });
+
+  ipcMain.handle('mantis:secureStore:keys', (event) => {
+    assertTrusted(event);
+    return Object.keys(readSecureStoreData());
+  });
+
+  ipcMain.handle('mantis:secureStore:clear', (event) => {
+    assertTrusted(event);
+    writeSecureStoreData({});
+    return true;
+  });
+
+  ipcMain.handle('mantis:db:query', (event, sql, params, dbName) => {
+    assertTrusted(event);
+    assertSafeSql(sql);
+    const db = getDatabase(dbName);
+    return executeStatement(db.prepare(sql), 'all', params);
+  });
+
+  ipcMain.handle('mantis:db:get', (event, sql, params, dbName) => {
+    assertTrusted(event);
+    assertSafeSql(sql);
+    const db = getDatabase(dbName);
+    return executeStatement(db.prepare(sql), 'get', params) ?? null;
+  });
+
+  ipcMain.handle('mantis:db:run', (event, sql, params, dbName) => {
+    assertTrusted(event);
+    assertSafeSql(sql);
+    const db = getDatabase(dbName);
+    return serializeRunResult(executeStatement(db.prepare(sql), 'run', params));
+  });
+
+  ipcMain.handle('mantis:db:exec', (event, sql, dbName) => {
+    assertTrusted(event);
+    assertSafeSql(sql);
+    const db = getDatabase(dbName);
+    db.exec(sql);
+    return true;
+  });
+
+  ipcMain.handle('mantis:db:transaction', (event, statements, dbName) => {
+    assertTrusted(event);
+    if (!Array.isArray(statements)) {
+      throw new Error('Transaction statements must be an array of { sql, params }.');
+    }
+    const db = getDatabase(dbName);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const item of statements) {
+        if (!item || typeof item !== 'object') {
+          throw new Error('Each transaction item must be an object { sql, params }.');
+        }
+        assertSafeSql(item.sql);
+        results.push(serializeRunResult(executeStatement(db.prepare(item.sql), 'run', item.params)));
+      }
+      db.exec('COMMIT');
+      return results;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  });
+
+  ipcMain.handle('mantis:shortcuts:register', (event, accelerator, id) => {
+    assertTrusted(event);
+    if (typeof accelerator !== 'string' || !accelerator.trim()) {
+      throw new Error('Shortcut accelerator must be a non-empty string.');
+    }
+    if (registeredShortcuts.has(accelerator)) {
+      try { globalShortcut.unregister(accelerator); } catch {}
+      registeredShortcuts.delete(accelerator);
+    }
+    const shortcutId = typeof id === 'string' && id ? id : accelerator;
+    const ok = globalShortcut.register(accelerator, () => {
+      sendToMain('mantis:shortcuts:trigger', { accelerator, id: shortcutId });
+    });
+    if (ok) {
+      registeredShortcuts.set(accelerator, shortcutId);
+    }
+    return ok;
+  });
+
+  ipcMain.handle('mantis:shortcuts:unregister', (event, accelerator) => {
+    assertTrusted(event);
+    if (typeof accelerator !== 'string' || !accelerator.trim()) return false;
+    globalShortcut.unregister(accelerator);
+    return registeredShortcuts.delete(accelerator);
+  });
+
+  ipcMain.handle('mantis:shortcuts:unregisterAll', (event) => {
+    assertTrusted(event);
+    globalShortcut.unregisterAll();
+    registeredShortcuts.clear();
+    return true;
+  });
+
+  ipcMain.handle('mantis:shortcuts:isRegistered', (event, accelerator) => {
+    assertTrusted(event);
+    if (typeof accelerator !== 'string' || !accelerator.trim()) return false;
+    return globalShortcut.isRegistered(accelerator);
+  });
+
   ipcMain.handle('mantis:updater:check', async (event) => {
     assertTrusted(event);
     return checkForUpdates();
@@ -1724,6 +2075,9 @@ app.on('before-quit', () => {
 });
 app.on('will-quit', () => {
   isQuitting = true;
+  try { globalShortcut.unregisterAll(); } catch {}
+  registeredShortcuts.clear();
+  closeAllDatabases();
   stopBackend();
   closeBackendLogStream();
 });

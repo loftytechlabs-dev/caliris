@@ -9,7 +9,20 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { startMobileForwarder } = require('../src/mobile-server.cjs');
-const { prepare, build, setup, init, doctor, eject, initCi, findPackagedExecutable, getAvailablePort, pruneElectronLocales } = require('../src/mantis.cjs');
+const {
+  prepare,
+  build,
+  setup,
+  init,
+  create,
+  doctor,
+  eject,
+  initCi,
+  generateUpdateManifest,
+  findPackagedExecutable,
+  getAvailablePort,
+  pruneElectronLocales,
+} = require('../src/mantis.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -242,7 +255,7 @@ test('rejects invalid window and allowedOrigins config', async (t) => {
 test('CLI prints help, reports unknown flags, and setup verifies runtime', async () => {
   const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
-  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|mobile\|preview\|setup\|init\|doctor\|eject\|init-ci\]/);
+  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|mobile\|preview\|setup\|init\|create\|doctor\|eject\|init-ci\]/);
   assert.match(stdout, /--mobile/);
   assert.match(stdout, /--port/);
   assert.match(stdout, /--tunnel/);
@@ -718,4 +731,102 @@ test('bundles custom electron.main/preload hooks and ejects standalone project',
 
   await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ electron: { main: 'electron/missing.js' } }));
   await assert.rejects(prepare(project), /does not exist/);
+});
+
+test('loads mantis.config.ts with defineConfig helper and validates backend.command sidecar', async (t) => {
+  const project = await fixture({
+    'public/index.html': '<h1>Sidecar App</h1>',
+    'server.py': 'print("ok")',
+    'mantis.config.ts': `
+      import { defineConfig } from 'mantis-desktop';
+      export default defineConfig({
+        name: 'Typed Sidecar',
+        version: '0.2.0',
+        backend: {
+          command: ['python3', 'server.py', '--port', '$PORT'],
+          assets: ['public'],
+        },
+      });
+    `,
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  assert.equal(prepared.name, 'Typed Sidecar');
+  assert.equal(prepared.backend.format, 'sidecar');
+  assert.deepEqual(prepared.backend.command, ['python3', 'server.py', '--port', '$PORT']);
+
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.deepEqual(runtime.backend.command, ['python3', 'server.py', '--port', '$PORT']);
+  assert.equal(existsSync(path.join(prepared.generated, 'backend', 'server.py')), true);
+
+  const report = await doctor(project);
+  assert.equal(report.ok, true);
+  assert.ok(report.checks.some((c) => c.name === 'config' && c.message.includes('mantis.config.ts')));
+
+  await fs.writeFile(
+    path.join(project, 'mantis.config.ts'),
+    `export default { backend: { entry: 'server.py', command: 'python3 server.py' } };`
+  );
+  await assert.rejects(prepare(project), /not both/);
+});
+
+test('scaffolds starter templates via mantis create', async (t) => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-create-'));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+
+  const expressDir = path.join(base, 'notes-app');
+  const res1 = await create(expressDir, { template: 'express-sqlite' });
+  assert.equal(res1.template, 'express-sqlite');
+  assert.equal(existsSync(path.join(expressDir, 'server.js')), true);
+  assert.equal(existsSync(path.join(expressDir, 'mantis.config.json')), true);
+
+  const pyDir = path.join(base, 'py-app');
+  const res2 = await create(pyDir, { template: 'python' });
+  assert.equal(res2.template, 'python');
+  const pyCfg = JSON.parse(await fs.readFile(path.join(pyDir, 'mantis.config.json'), 'utf8'));
+  assert.ok(Array.isArray(pyCfg.backend.command));
+
+  const reactDir = path.join(base, 'vite-app');
+  const res3 = await create(reactDir, { template: 'react-vite' });
+  assert.equal(res3.template, 'react-vite');
+  assert.equal(existsSync(path.join(reactDir, 'mantis.config.ts')), true);
+
+  await assert.rejects(create(reactDir, { template: 'react-vite' }), /not empty/);
+  await assert.rejects(create(path.join(base, 'bad'), { template: 'unknown-stack' }), /Unknown template/);
+});
+
+test('generates SHA-512 auto-update manifest and serves /__mantis dashboard', async (t) => {
+  const crypto = require('node:crypto');
+  const project = await fixture({
+    'index.html': '<h1>Dashboard Test</h1>',
+    'mantis.config.json': JSON.stringify({
+      name: 'DashApp',
+      version: '1.2.3',
+      updater: { github: 'acme/dashapp' },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const outDir = path.join(project, 'out-mac');
+  await fs.mkdir(outDir, { recursive: true });
+  const dmgPayload = Buffer.from('fake-dmg-binary-contents');
+  await fs.writeFile(path.join(outDir, 'dashapp-1.2.3.dmg'), dmgPayload);
+  const manifestPath = await generateUpdateManifest(outDir, { version: '1.2.3' }, 'darwin');
+  assert.ok(manifestPath.endsWith('latest-mac.yml'));
+  const yaml = await fs.readFile(manifestPath, 'utf8');
+  const expectedSha = crypto.createHash('sha512').update(dmgPayload).digest('base64');
+  assert.match(yaml, /version: 1\.2\.3/);
+  assert.match(yaml, /path: dashapp-1\.2\.3\.dmg/);
+  assert.ok(yaml.includes(expectedSha));
+
+  const prepared = await prepare(project);
+  const forwarder = await startMobileForwarder(prepared, { port: 0 });
+  t.after(() => forwarder.close());
+
+  const dashHtml = await fetch(`${forwarder.localUrl}/__mantis`).then((r) => r.text());
+  assert.match(dashHtml, /Mantis Dev Dashboard/);
+  assert.match(dashHtml, /<svg /);
+  const reloadRes = await fetch(`${forwarder.localUrl}/__mantis/reload`, { method: 'POST' });
+  assert.equal(reloadRes.status, 200);
 });

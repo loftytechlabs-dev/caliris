@@ -1,12 +1,15 @@
 'use strict';
 
 const { watch: fsWatch, accessSync } = require('node:fs');
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
+const Module = require('node:module');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { packager } = require('@electron/packager');
+const { flipFuses, FuseVersion, FuseV1Options } = require('@electron/fuses');
 const esbuild = require('esbuild');
 const png2icons = require('png2icons');
 const { Resvg } = require('@resvg/resvg-js');
@@ -25,6 +28,73 @@ async function exists(file) {
 async function readJson(file, fallback = {}) {
   if (!(await exists(file))) return fallback;
   return JSON.parse(await fs.readFile(file, 'utf8'));
+}
+
+function defineConfig(config) {
+  return config;
+}
+
+const CONFIG_CANDIDATES = [
+  'mantis.config.json',
+  'mantis.config.ts',
+  'mantis.config.mts',
+  'mantis.config.mjs',
+  'mantis.config.cjs',
+  'mantis.config.js',
+];
+
+async function loadProjectConfig(project) {
+  for (const fileName of CONFIG_CANDIDATES) {
+    const configPath = path.join(project, fileName);
+    if (!(await exists(configPath))) continue;
+    if (fileName.endsWith('.json')) {
+      const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
+      if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        throw new Error(`${fileName} must export a JSON object`);
+      }
+      return { config, file: configPath, fileName };
+    }
+    const result = await esbuild.build({
+      entryPoints: [configPath],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'node',
+      external: ['electron'],
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'mantis-desktop-config-virtual',
+          setup(buildApi) {
+            buildApi.onResolve({ filter: /^mantis-desktop$/ }, () => ({
+              path: 'mantis-desktop',
+              namespace: 'mantis-virtual',
+            }));
+            buildApi.onLoad({ filter: /.*/, namespace: 'mantis-virtual' }, () => ({
+              contents: 'module.exports = { defineConfig: function defineConfig(c) { return c; } };',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const compiled = result.outputFiles[0].text;
+    const mod = new Module(configPath, module);
+    mod.filename = configPath;
+    mod.paths = Module._nodeModulePaths(project);
+    mod._compile(compiled, configPath);
+    let loaded = mod.exports && mod.exports.__esModule && 'default' in mod.exports
+      ? mod.exports.default
+      : (mod.exports?.default ?? mod.exports);
+    if (typeof loaded === 'function') {
+      loaded = await loaded();
+    }
+    if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
+      throw new Error(`${fileName} must export a configuration object`);
+    }
+    return { config: loaded, file: configPath, fileName };
+  }
+  return { config: {}, file: null, fileName: null };
 }
 
 const WINDOWS_CMD_TOOLS = new Set(['npm', 'pnpm', 'yarn', 'npx']);
@@ -150,10 +220,26 @@ function validateBackendConfig(config) {
   if (config.backend === undefined || config.backend === false) return null;
   const explicit = config.backend;
   if (!explicit || typeof explicit !== 'object' || Array.isArray(explicit)) {
-    throw new Error('backend must be an object with an entry file');
+    throw new Error('backend must be an object with an entry file or command');
   }
-  if (!explicit.entry) throw new Error('backend.entry is required');
-  validateRelativePath(explicit.entry, 'backend.entry');
+  if (explicit.entry && explicit.command) {
+    throw new Error('Specify either backend.entry or backend.command, not both');
+  }
+  if (!explicit.entry && !explicit.command) {
+    throw new Error('backend.entry or backend.command is required');
+  }
+  if (explicit.entry) {
+    validateRelativePath(explicit.entry, 'backend.entry');
+  }
+  if (explicit.command !== undefined) {
+    const validStr = typeof explicit.command === 'string' && explicit.command.trim().length > 0;
+    const validArr = Array.isArray(explicit.command)
+      && explicit.command.length > 0
+      && explicit.command.every((x) => typeof x === 'string' && x.trim().length > 0);
+    if (!validStr && !validArr) {
+      throw new Error('backend.command must be a non-empty string or array of strings');
+    }
+  }
   const assets = explicit.assets || ['public', 'views', 'dist', 'build', 'out'];
   if (!Array.isArray(assets) || !assets.every(x => typeof x === 'string')) {
     throw new Error('backend.assets must be an array of project paths');
@@ -169,22 +255,38 @@ function validateBackendConfig(config) {
   if (explicit.auth !== undefined && typeof explicit.auth !== 'boolean') {
     throw new Error('backend.auth must be a boolean');
   }
+  if (explicit.watch !== undefined && typeof explicit.watch !== 'boolean') {
+    throw new Error('backend.watch must be a boolean');
+  }
   if (explicit.format !== undefined && !['cjs', 'esm'].includes(explicit.format)) {
     throw new Error('backend.format must be "cjs" or "esm"');
   }
   return {
-    entry: explicit.entry,
+    ...(explicit.entry ? { entry: explicit.entry } : {}),
+    ...(explicit.command ? { command: explicit.command } : {}),
     assets,
-    bundle: explicit.bundle !== false,
+    bundle: explicit.command ? false : explicit.bundle !== false,
     format: explicit.format || null,
     port,
-    auth: explicit.auth !== false,
+    watch: explicit.watch !== false,
+    auth: explicit.command ? false : explicit.auth !== false,
   };
 }
 
 async function detectBackend(project, config, pkg) {
   if (config.backend === false) return null;
   const explicit = validateBackendConfig(config);
+  if (explicit?.command) {
+    return {
+      command: explicit.command,
+      assets: explicit.assets,
+      bundle: false,
+      format: 'sidecar',
+      watch: explicit.watch,
+      port: explicit.port,
+      auth: false,
+    };
+  }
   let entry = explicit?.entry;
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   const hasServerFramework = Boolean(
@@ -216,6 +318,7 @@ async function detectBackend(project, config, pkg) {
     bundle: explicit ? explicit.bundle : true,
     format: explicit?.format || inferredFormat,
     explicitFormat: Boolean(explicit?.format),
+    watch: explicit ? explicit.watch : true,
     port: explicit ? explicit.port : null,
     auth: explicit ? explicit.auth : true,
   };
@@ -559,7 +662,7 @@ async function findNativeAddonPackages(nodeModulesDir) {
 }
 
 async function copyFullBackend(project, destination, backend) {
-  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage', '__pycache__']);
   await fs.mkdir(destination, { recursive: true });
   for (const entry of await fs.readdir(project)) {
     if (entry.startsWith('.') || blocked.has(entry)) continue;
@@ -576,14 +679,14 @@ async function copyFullBackend(project, destination, backend) {
     }
   }
   const nodeModules = path.join(project, 'node_modules');
-  if (await exists(nodeModules)) {
+  if (!backend.command && await exists(nodeModules)) {
     await fs.cp(nodeModules, path.join(destination, 'node_modules'), {
       recursive: true,
       dereference: true,
       filter: (file) => path.basename(file) !== '.bin',
     });
   }
-  return backend.entry;
+  return backend.entry || null;
 }
 
 function backendEsbuildOptions(project, backend, format, outfile, nativePkgs, plugins) {
@@ -608,6 +711,10 @@ function backendEsbuildOptions(project, backend, format, outfile, nativePkgs, pl
 
 async function prepareBackend(project, destination, backend) {
   await fs.mkdir(destination, { recursive: true });
+  if (backend.command) {
+    await copyFullBackend(project, destination, backend);
+    return null;
+  }
   const nodeModules = path.join(project, 'node_modules');
   const nativePkgs = await findNativeAddonPackages(nodeModules);
   const templateDir = path.join(__dirname, '..', 'templates', 'electron');
@@ -726,7 +833,10 @@ async function writeGenerated(project, name, version, identifier, frontend, back
 
   let bundledEntry = null;
   if (backend) {
-    console.log(`Mantis: preparing Node server from ${backend.entry}`);
+    const label = backend.command
+      ? `sidecar (${Array.isArray(backend.command) ? backend.command.join(' ') : backend.command})`
+      : `Node server from ${backend.entry}`;
+    console.log(`Mantis: preparing ${label}`);
     bundledEntry = await prepareBackend(project, path.join(generated, 'backend'), backend);
   }
 
@@ -746,12 +856,17 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     ...(options.splash !== undefined ? { splash: options.splash } : {}),
     devUrl: options.devUrl || null,
     devMode: Boolean(options.devMode),
-    backend: bundledEntry
-      ? {
-          entry: bundledEntry,
-          ...(backend.port ? { port: backend.port } : {}),
-          ...(backend.auth === false ? { auth: false } : {}),
-        }
+    backend: backend
+      ? (backend.command
+          ? {
+              command: backend.command,
+              ...(backend.port ? { port: backend.port } : {}),
+            }
+          : {
+              entry: bundledEntry,
+              ...(backend.port ? { port: backend.port } : {}),
+              ...(backend.auth === false ? { auth: false } : {}),
+            })
       : null,
   };
 
@@ -835,7 +950,7 @@ async function prepare(projectInput, prepareOptions = {}) {
   const project = path.resolve(projectInput);
   const stat = await fs.stat(project).catch(() => null);
   if (!stat?.isDirectory()) throw new Error(`Project directory does not exist: ${project}`);
-  const config = await readJson(path.join(project, 'mantis.config.json'));
+  const { config } = await loadProjectConfig(project);
   const pkg = await readJson(path.join(project, 'package.json'));
   const name = safeName(config.name || pkg.productName || pkg.name || path.basename(project));
   const version = config.version || pkg.version || '0.1.0';
@@ -975,7 +1090,7 @@ async function setup() {
 }
 
 async function startBackendDevWatch(prepared) {
-  if (!prepared.backend) return () => {};
+  if (!prepared.backend || prepared.backend.watch === false) return () => {};
   const backendDir = path.join(prepared.generated, 'backend');
   const reloadMarker = path.join(backendDir, '.mantis-reload');
   const writeReload = async (type) => {
@@ -1036,7 +1151,7 @@ async function startBackendDevWatch(prepared) {
   }
 
   if (!esbuildCtx) {
-    const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+    const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage', '__pycache__']);
     let timer = null;
     try {
       const watcher = fsWatch(prepared.project, { recursive: true }, (_event, filename) => {
@@ -1432,6 +1547,76 @@ function configurePackSigning(packOptions, prepared, targetPlatform) {
   }
 }
 
+async function applyElectronFuses({ buildPath, platform }, prepared) {
+  const electronTarget = platform === 'darwin'
+    ? path.join(buildPath, 'Electron.app')
+    : platform === 'win32'
+      ? path.join(buildPath, 'electron.exe')
+      : path.join(buildPath, 'electron');
+  if (!existsSyncSafe(electronTarget)) return;
+
+  // Node backends launch via ELECTRON_RUN_AS_NODE=1; frontend-only & sidecar apps lock it off.
+  const allowRunAsNode = Boolean(prepared.backend && !prepared.backend.command);
+  await flipFuses(electronTarget, {
+    version: FuseVersion.V1,
+    resetAdHocDarwinSignature: platform === 'darwin',
+    [FuseV1Options.RunAsNode]: allowRunAsNode,
+    [FuseV1Options.EnableCookieEncryption]: true,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+    [FuseV1Options.EnableNodeCliInspectArguments]: false,
+    [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
+    [FuseV1Options.OnlyLoadAppFromAsar]: true,
+  });
+}
+
+async function generateUpdateManifest(targetPlatformOut, prepared, targetPlatform = process.platform) {
+  const entries = await fs.readdir(targetPlatformOut);
+  const artifactExts = targetPlatform === 'darwin'
+    ? ['.dmg', '.zip']
+    : targetPlatform === 'win32'
+      ? ['.exe', '.zip']
+      : ['.AppImage', '.deb', '.tar.gz'];
+
+  const artifacts = [];
+  for (const ext of artifactExts) {
+    for (const entry of entries) {
+      if (entry.endsWith(ext) && !artifacts.includes(entry)) {
+        const full = path.join(targetPlatformOut, entry);
+        const st = await fs.stat(full).catch(() => null);
+        if (st?.isFile()) {
+          const buf = await fs.readFile(full);
+          const sha512 = crypto.createHash('sha512').update(buf).digest('base64');
+          artifacts.push({ url: entry, sha512, size: st.size });
+        }
+      }
+    }
+  }
+  if (!artifacts.length) return null;
+
+  const primary = artifacts[0];
+  const manifestName = targetPlatform === 'darwin'
+    ? 'latest-mac.yml'
+    : targetPlatform === 'win32'
+      ? 'latest.yml'
+      : 'latest-linux.yml';
+  const manifestPath = path.join(targetPlatformOut, manifestName);
+  const lines = [
+    `version: ${prepared.version}`,
+    'files:',
+    ...artifacts.flatMap((file) => [
+      `  - url: ${file.url}`,
+      `    sha512: ${file.sha512}`,
+      `    size: ${file.size}`,
+    ]),
+    `path: ${primary.url}`,
+    `sha512: ${primary.sha512}`,
+    `releaseDate: '${new Date().toISOString()}'`,
+  ];
+  await fs.writeFile(manifestPath, lines.join('\n') + '\n');
+  console.log(`Mantis: wrote update manifest (${manifestName})`);
+  return manifestPath;
+}
+
 async function build(projectInput, outOrOptions) {
   const options = typeof outOrOptions === 'string' ? { out: outOrOptions } : (outOrOptions || {});
   const { platform: targetPlatform, arch: targetArch } = validateBuildTarget(options.platform, options.arch);
@@ -1472,6 +1657,7 @@ async function build(projectInput, outOrOptions) {
       asar: prepared.backend ? { unpackDir: 'backend' } : true,
       afterExtract: [async (extractOpts) => {
         await pruneElectronLocales(extractOpts, prepared.locales);
+        await applyElectronFuses(extractOpts, prepared);
       }],
     };
     configurePackSigning(packOptions, prepared, targetPlatform);
@@ -1500,6 +1686,9 @@ async function build(projectInput, outOrOptions) {
     }
     if (options.installer || prepared.config.installer) {
       await createInstaller(targetPlatformOut, prepared, targetPlatform, targetArch);
+      if (prepared.updater) {
+        await generateUpdateManifest(targetPlatformOut, prepared, targetPlatform);
+      }
     }
     await fs.writeFile(path.join(out, '.mantis-output'), 'Generated by Mantis.\n');
     console.log(`Mantis: desktop app ready in ${out}`);
@@ -1720,16 +1909,23 @@ async function doctor(projectInput = '.') {
   }
 
   let config = {};
-  const configFile = path.join(project, 'mantis.config.json');
+  let configLabel = null;
   const pkg = await readJson(path.join(project, 'package.json')).catch((err) => {
     add('packageJson', 'fail', `Invalid package.json: ${err.message}`);
     return {};
   });
   const name = safeName(pkg.productName || pkg.name || path.basename(project));
 
-  if (await exists(configFile)) {
+  try {
+    const loaded = await loadProjectConfig(project);
+    config = loaded.config;
+    configLabel = loaded.fileName;
+  } catch (err) {
+    add('config', 'fail', `mantis config error: ${err.message}`);
+  }
+
+  if (configLabel) {
     try {
-      config = JSON.parse(await fs.readFile(configFile, 'utf8'));
       if (config.version && !/^\d+\.\d+\.\d+/.test(config.version)) throw new Error('App version must start with major.minor.patch');
       if (config.identifier && !/^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/.test(config.identifier)) throw new Error('Invalid app identifier');
       validateWindowConfig(config.window, name);
@@ -1746,12 +1942,12 @@ async function doctor(projectInput = '.') {
         throw new Error('allowPopups must be a boolean');
       }
       validateBackendConfig(config);
-      add('config', 'pass', 'mantis.config.json is valid');
+      add('config', 'pass', `${configLabel} is valid`);
     } catch (err) {
-      add('config', 'fail', `mantis.config.json error: ${err.message}`);
+      add('config', 'fail', `${configLabel} error: ${err.message}`);
     }
-  } else {
-    add('config', 'pass', 'No mantis.config.json (using zero-config defaults)');
+  } else if (!checks.some((c) => c.name === 'config')) {
+    add('config', 'pass', 'No mantis config file (using zero-config defaults)');
   }
 
   for (const [label, iconRel] of [['icon', config.icon], ['tray.icon', config.tray?.icon]]) {
@@ -1767,7 +1963,13 @@ async function doctor(projectInput = '.') {
   try {
     const backend = await detectBackend(project, config, pkg);
     if (backend) {
-      add('appEntry', 'pass', `Backend entry detected: ${backend.entry} (${backend.format})`);
+      add(
+        'appEntry',
+        'pass',
+        backend.command
+          ? `Backend sidecar configured: ${Array.isArray(backend.command) ? backend.command.join(' ') : backend.command}`
+          : `Backend entry detected: ${backend.entry} (${backend.format})`
+      );
     } else {
       try {
         const frontend = await findFrontend(project, config);
@@ -1804,6 +2006,357 @@ async function doctor(projectInput = '.') {
   return { ok: checks.every((c) => c.status !== 'fail'), checks };
 }
 
+const CREATE_TEMPLATES = ['plain', 'react-vite', 'express-sqlite', 'python'];
+
+function templateFiles(templateName, appName, appSlug) {
+  const pkgBase = {
+    name: appSlug,
+    version: '0.1.0',
+    private: true,
+    scripts: {
+      dev: 'mantis dev',
+      build: 'mantis build',
+    },
+  };
+
+  if (templateName === 'plain') {
+    return {
+      files: {
+        'package.json': JSON.stringify(pkgBase, null, 2) + '\n',
+        'mantis.config.json': JSON.stringify({
+          name: appName,
+          version: '0.1.0',
+          window: {
+            title: appName,
+            width: 1080,
+            height: 720,
+            backgroundColor: '#0f172a',
+          },
+        }, null, 2) + '\n',
+        'index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${appName}</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: grid; place-items: center; min-height: 100vh; }
+    main { max-width: 520px; padding: 2rem; border-radius: 14px; background: #1e293b; border: 1px solid #334155; }
+    button { background: #38bdf8; color: #0f172a; border: 0; border-radius: 8px; padding: 0.6rem 1rem; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${appName}</h1>
+    <p id="status">Built-in SQLite & encrypted keychain ready.</p>
+    <button id="save-btn">Save Sample Note</button>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>
+`,
+        'renderer.js': `const statusEl = document.getElementById('status');
+async function init() {
+  await window.mantis.db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, created_at TEXT NOT NULL)');
+  const rows = await window.mantis.db.query('SELECT * FROM notes ORDER BY id DESC LIMIT 5');
+  statusEl.textContent = \`Stored notes in SQLite: \${rows.length}\`;
+}
+document.getElementById('save-btn').addEventListener('click', async () => {
+  await window.mantis.db.run('INSERT INTO notes (body, created_at) VALUES (?, ?)', ['Hello from Mantis', new Date().toISOString()]);
+  await init();
+});
+init();
+`,
+      },
+      needsNpmInstall: false,
+    };
+  }
+
+  if (templateName === 'react-vite') {
+    return {
+      files: {
+        'package.json': JSON.stringify({
+          name: appSlug,
+          version: '0.1.0',
+          private: true,
+          type: 'module',
+          scripts: {
+            dev: 'vite',
+            build: 'vite build',
+          },
+          dependencies: {
+            react: '^19.0.0',
+            'react-dom': '^19.0.0',
+          },
+          devDependencies: {
+            '@vitejs/plugin-react': '^4.3.4',
+            vite: '^6.0.0',
+          },
+        }, null, 2) + '\n',
+        'mantis.config.ts': `import { defineConfig } from 'mantis-desktop';
+
+export default defineConfig({
+  name: ${JSON.stringify(appName)},
+  version: '0.1.0',
+  frontendDist: 'dist',
+  devCommand: ['npm', 'run', 'dev'],
+  devUrl: 'http://localhost:5173',
+  window: {
+    title: ${JSON.stringify(appName)},
+    width: 1120,
+    height: 760,
+    backgroundColor: '#0b1120',
+  },
+});
+`,
+        'vite.config.js': `import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+});
+`,
+        'index.html': `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${appName}</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+`,
+        'src/main.jsx': `import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App.jsx';
+
+createRoot(document.getElementById('root')).render(<App />);
+`,
+        'src/App.jsx': `import React, { useEffect, useState } from 'react';
+
+export default function App() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    window.mantis?.app?.setBadgeCount(count);
+  }, [count]);
+  return (
+    <main style={{ fontFamily: 'system-ui', padding: '2rem', color: '#f8fafc', background: '#0b1120', minHeight: '100vh' }}>
+      <h1>${appName}</h1>
+      <p>React + Vite + Mantis TypeScript config ready.</p>
+      <button onClick={() => setCount((c) => c + 1)}>Badge Count: {count}</button>
+    </main>
+  );
+}
+`,
+      },
+      needsNpmInstall: true,
+    };
+  }
+
+  if (templateName === 'express-sqlite') {
+    return {
+      files: {
+        'package.json': JSON.stringify({
+          name: appSlug,
+          version: '0.1.0',
+          private: true,
+          main: 'server.js',
+          scripts: {
+            start: 'node server.js',
+          },
+          dependencies: {
+            express: '^4.21.2',
+          },
+        }, null, 2) + '\n',
+        'mantis.config.json': JSON.stringify({
+          name: appName,
+          version: '0.1.0',
+          backend: {
+            entry: 'server.js',
+            assets: ['public'],
+          },
+          window: {
+            title: appName,
+            width: 1100,
+            height: 740,
+            backgroundColor: '#0f172a',
+          },
+        }, null, 2) + '\n',
+        'server.js': `const path = require('node:path');
+const express = require('express');
+
+const app = express();
+const host = process.env.HOST || '127.0.0.1';
+const port = Number(process.env.PORT || 3000);
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, app: ${JSON.stringify(appName)} });
+});
+
+app.listen(port, host, () => {
+  console.log(\`Express server listening on http://\${host}:\${port}\`);
+});
+`,
+        'public/index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${appName}</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; }
+    .card { max-width: 600px; margin: 2rem auto; padding: 1.5rem; background: #1e293b; border-radius: 12px; }
+    input { padding: 0.5rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; width: 70%; }
+    button { padding: 0.5rem 1rem; border-radius: 6px; border: 0; background: #22d3ee; color: #0f172a; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${appName}</h1>
+    <p id="api-status">Checking Express API…</p>
+    <form id="note-form">
+      <input id="note-input" placeholder="Save note to local SQLite..." required />
+      <button type="submit">Save</button>
+    </form>
+    <ul id="notes"></ul>
+  </div>
+  <script>
+    async function load() {
+      const health = await fetch('/api/health').then((r) => r.json());
+      document.getElementById('api-status').textContent = 'Express API: ' + (health.ok ? 'Online' : 'Offline');
+      if (window.mantis?.db) {
+        await window.mantis.db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)');
+        const rows = await window.mantis.db.query('SELECT * FROM items ORDER BY id DESC');
+        document.getElementById('notes').innerHTML = rows.map((r) => '<li>' + r.text.replace(/</g, '&lt;') + '</li>').join('');
+      }
+    }
+    document.getElementById('note-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('note-input');
+      if (window.mantis?.db) {
+        await window.mantis.db.run('INSERT INTO items (text) VALUES (?)', [input.value]);
+      }
+      input.value = '';
+      await load();
+    });
+    load();
+  </script>
+</body>
+</html>
+`,
+      },
+      needsNpmInstall: true,
+    };
+  }
+
+  return {
+    files: {
+      'mantis.config.json': JSON.stringify({
+        name: appName,
+        version: '0.1.0',
+        backend: {
+          command: ['python3', 'server.py', '--port', '$PORT'],
+          assets: ['public'],
+        },
+        window: {
+          title: appName,
+          width: 1040,
+          height: 700,
+          backgroundColor: '#111827',
+        },
+      }, null, 2) + '\n',
+      'server.py': `import argparse
+import http.server
+import json
+import os
+import pathlib
+
+ROOT = pathlib.Path(__file__).parent / "public"
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def do_GET(self):
+        if self.path == "/api/health":
+            payload = json.dumps({"ok": True, "runtime": "python"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        super().do_GET()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    args = parser.parse_args()
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = http.server.ThreadingHTTPServer((host, args.port), Handler)
+    print(f"Python sidecar listening on http://{host}:{args.port}", flush=True)
+    server.serve_forever()
+`,
+      'public/index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${appName}</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #111827; color: #f9fafb; display: grid; place-items: center; min-height: 100vh; }
+    main { max-width: 520px; padding: 2rem; background: #1f2937; border-radius: 14px; border: 1px solid #374151; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${appName}</h1>
+    <p id="status">Connecting to Python sidecar…</p>
+  </main>
+  <script>
+    fetch('/api/health').then((r) => r.json()).then((data) => {
+      document.getElementById('status').textContent = 'Sidecar connected: ' + JSON.stringify(data);
+    });
+  </script>
+</body>
+</html>
+`,
+    },
+    needsNpmInstall: false,
+  };
+}
+
+async function create(targetDirInput, options = {}) {
+  const templateName = options.template || 'plain';
+  if (!CREATE_TEMPLATES.includes(templateName)) {
+    throw new Error(`Unknown template "${templateName}". Choose one of: ${CREATE_TEMPLATES.join(', ')}`);
+  }
+  const directory = path.resolve(targetDirInput);
+  if (await exists(directory)) {
+    const entries = await fs.readdir(directory);
+    if (entries.length && !options.force) {
+      throw new Error(`Target directory is not empty: ${directory} (pass --force to overwrite)`);
+    }
+  }
+  await fs.mkdir(directory, { recursive: true });
+  const appName = safeName(path.basename(directory));
+  const appSlug = slug(appName);
+  const spec = templateFiles(templateName, appName, appSlug);
+  const createdFiles = [];
+  for (const [relPath, contents] of Object.entries(spec.files)) {
+    const fullPath = path.join(directory, relPath);
+    await fs.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.writeFile(fullPath, contents, 'utf8');
+    createdFiles.push(relPath);
+  }
+  console.log(`Mantis: created ${templateName} app at ${directory}`);
+  console.log(`Next steps:\n  cd ${directory}${spec.needsNpmInstall ? '\n  npm install' : ''}\n  mantis dev`);
+  return { directory, template: templateName, files: createdFiles };
+}
+
 async function eject(projectInput, options = {}) {
   const project = path.resolve(projectInput);
   const out = path.resolve(options.out || path.join(project, 'mantis-ejected'));
@@ -1838,6 +2391,8 @@ async function eject(projectInput, options = {}) {
 }
 
 module.exports = {
+  defineConfig,
+  loadProjectConfig,
   prepare,
   build,
   dev,
@@ -1845,9 +2400,11 @@ module.exports = {
   preview,
   setup,
   init,
+  create,
   doctor,
   eject,
   initCi,
+  generateUpdateManifest,
   findPackagedExecutable,
   getAvailablePort,
   pruneElectronLocales,
