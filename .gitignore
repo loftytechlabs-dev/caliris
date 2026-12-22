@@ -1,8 +1,8 @@
 node_modules/
 dist/
 build/
-mantis-dist/
-mantis-ejected/
-.mantis/
+caliris-dist/
+caliris-ejected/
+.caliris/
 .DS_Store
-mantis-desktop-*.tgz
+caliris-*.tgz

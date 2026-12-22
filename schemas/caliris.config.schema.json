@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/loftytechlabs-dev/mantis/schemas/mantis.config.schema.json",
-  "title": "Mantis Desktop Configuration",
+  "$id": "https://github.com/loftytechlabs-dev/caliris/schemas/caliris.config.schema.json",
+  "title": "Caliris Desktop Configuration",
   "type": "object",
   "additionalProperties": false,
   "properties": {

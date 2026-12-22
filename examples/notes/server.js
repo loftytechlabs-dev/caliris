@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const express = require('express');
 
 const app = express();
-const notesDir = process.env.MANTIS_NOTES_DIR || path.join(os.homedir(), '.mantis-notes');
+const notesDir = process.env.CALIRIS_NOTES_DIR || path.join(os.homedir(), '.caliris-notes');
 const publicDir = path.join(process.cwd(), 'public');
 
 app.use(express.json({ limit: '1mb' }));
@@ -24,8 +24,8 @@ async function ensureNotesDir() {
   if (entries.some((name) => name.endsWith('.json'))) return;
   const welcome = {
     id: 'welcome',
-    title: 'Welcome to Mantis Notes',
-    body: 'This desktop app is packaged with Mantis (Chromium + Express).\n\n- Notes are saved locally in ~/.mantis-notes\n- Window controls use window.mantis\n- Backend runs via Electron\'s embedded Node runtime',
+    title: 'Welcome to Caliris Notes',
+    body: 'This desktop app is packaged with Caliris (Chromium + Express).\n\n- Notes are saved locally in ~/.caliris-notes\n- Window controls use window.caliris\n- Backend runs via Electron\'s embedded Node runtime',
     updatedAt: new Date().toISOString(),
   };
   await fs.writeFile(path.join(notesDir, 'welcome.json'), JSON.stringify(welcome, null, 2));
@@ -84,4 +84,4 @@ app.delete('/api/notes/:id', async (req, res) => {
 
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '127.0.0.1';
-app.listen(port, host, () => console.log(`Mantis Notes listening at http://${host}:${port}`));
+app.listen(port, host, () => console.log(`Caliris Notes listening at http://${host}:${port}`));

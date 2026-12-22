@@ -2,14 +2,14 @@
 
 const http = require('node:http');
 
-const token = process.env.MANTIS_AUTH_TOKEN;
+const token = process.env.CALIRIS_AUTH_TOKEN;
 
 if (token) {
   const origEmit = http.Server.prototype.emit;
   http.Server.prototype.emit = function patchedEmit(event, ...args) {
     if (event === 'request') {
       const [req, res] = args;
-      if (req?.headers?.['x-mantis-token'] !== token) {
+      if (req?.headers?.['x-caliris-token'] !== token) {
         if (res && !res.headersSent) {
           res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Forbidden');
@@ -18,7 +18,7 @@ if (token) {
       }
     } else if (event === 'upgrade') {
       const [req, socket] = args;
-      if (req?.headers?.['x-mantis-token'] !== token) {
+      if (req?.headers?.['x-caliris-token'] !== token) {
         if (socket && !socket.destroyed) {
           socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
           socket.destroy();
@@ -43,11 +43,11 @@ if (token) {
 
   if (typeof globalThis.fetch === 'function') {
     const origFetch = globalThis.fetch;
-    globalThis.fetch = function mantisPatchedFetch(input, init) {
+    globalThis.fetch = function calirisPatchedFetch(input, init) {
       const rawUrl = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
       if (isLocalBackendUrl(rawUrl)) {
         const headers = new Headers(init?.headers || (typeof input !== 'string' && !(input instanceof URL) ? input?.headers : undefined));
-        if (!headers.has('x-mantis-token')) headers.set('x-mantis-token', token);
+        if (!headers.has('x-caliris-token')) headers.set('x-caliris-token', token);
         return origFetch.call(this, input, { ...init, headers });
       }
       return origFetch.call(this, input, init);

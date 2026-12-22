@@ -2,7 +2,7 @@
 
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { findPackagedExecutable } = require('../src/mantis.cjs');
+const { findPackagedExecutable } = require('../src/caliris.cjs');
 
 const EXAMPLES = ['examples/plain', 'examples/react-vite', 'examples/express', 'examples/notes'];
 
@@ -11,7 +11,7 @@ function smokeLaunch(executable, cwd) {
     const args = process.platform === 'linux' ? ['--no-sandbox'] : [];
     const child = spawn(executable, args, {
       cwd,
-      env: { ...process.env, MANTIS_SMOKE_TEST: '1' },
+      env: { ...process.env, CALIRIS_SMOKE_TEST: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -28,7 +28,7 @@ function smokeLaunch(executable, cwd) {
     });
     child.on('exit', (code) => {
       clearTimeout(timer);
-      const match = /MANTIS_SMOKE_OK:(\{[^\n]*\})/.exec(out);
+      const match = /CALIRIS_SMOKE_OK:(\{[^\n]*\})/.exec(out);
       if (code === 0 && match) {
         resolve(JSON.parse(match[1]));
       } else {
@@ -43,7 +43,7 @@ async function main() {
   const targets = dirs.length ? dirs : EXAMPLES;
   for (const rel of targets) {
     const project = path.resolve(rel);
-    const out = path.join(project, 'mantis-dist');
+    const out = path.join(project, 'caliris-dist');
     const exe = await findPackagedExecutable(project, out);
     if (!exe) throw new Error(`Missing packaged executable in ${out}`);
     const info = await smokeLaunch(exe, path.dirname(exe));

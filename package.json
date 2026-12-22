@@ -1,5 +1,5 @@
 {
-  "name": "mantis-desktop",
+  "name": "caliris",
   "version": "0.2.0",
   "description": "Zero-boilerplate CLI to turn web and full-stack Node.js projects into Chromium desktop apps with mobile LAN/QR preview",
   "keywords": [
@@ -18,29 +18,29 @@
   ],
   "author": "LoftyTechLabs",
   "license": "MIT",
-  "homepage": "https://github.com/loftytechlabs-dev/mantis#readme",
+  "homepage": "https://github.com/loftytechlabs-dev/caliris#readme",
   "bugs": {
-    "url": "https://github.com/loftytechlabs-dev/mantis/issues"
+    "url": "https://github.com/loftytechlabs-dev/caliris/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/loftytechlabs-dev/mantis.git"
+    "url": "git+https://github.com/loftytechlabs-dev/caliris.git"
   },
   "type": "commonjs",
-  "types": "types/mantis.d.ts",
+  "types": "types/caliris.d.ts",
   "exports": {
     ".": {
-      "types": "./types/mantis.d.ts",
-      "require": "./src/mantis.cjs",
-      "default": "./src/mantis.cjs"
+      "types": "./types/caliris.d.ts",
+      "require": "./src/caliris.cjs",
+      "default": "./src/caliris.cjs"
     },
     "./types": {
-      "types": "./types/mantis.d.ts"
+      "types": "./types/caliris.d.ts"
     },
-    "./schema": "./schemas/mantis.config.schema.json"
+    "./schema": "./schemas/caliris.config.schema.json"
   },
   "bin": {
-    "mantis": "bin/mantis.cjs"
+    "caliris": "bin/caliris.cjs"
   },
   "scripts": {
     "test": "node --test test/*.test.cjs"

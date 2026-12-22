@@ -27,7 +27,7 @@ const {
   Tray,
 } = require('electron');
 
-const runtime = JSON.parse(fs.readFileSync(path.join(__dirname, 'mantis.runtime.json'), 'utf8'));
+const runtime = JSON.parse(fs.readFileSync(path.join(__dirname, 'caliris.runtime.json'), 'utf8'));
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -159,7 +159,7 @@ function sendToMain(channel, payload) {
 }
 
 function isDevMode() {
-  return Boolean(runtime.devMode || process.env.MANTIS_DEV_MODE === '1');
+  return Boolean(runtime.devMode || process.env.CALIRIS_DEV_MODE === '1');
 }
 
 function escapeHtml(text) {
@@ -223,7 +223,7 @@ function handleOpenFile(filePath) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
-    mainWindow.webContents.send('mantis:open-file', resolved);
+    mainWindow.webContents.send('caliris:open-file', resolved);
   }
 }
 
@@ -234,7 +234,7 @@ function handleDeepLink(url) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
-    mainWindow.webContents.send('mantis:open-url', url);
+    mainWindow.webContents.send('caliris:open-url', url);
   }
 }
 
@@ -283,7 +283,7 @@ function isTrustedAppOrigin(targetUrl) {
   if (!targetUrl) return false;
   let parsed;
   try { parsed = new URL(targetUrl); } catch { return false; }
-  if (appOrigin === 'app://mantis' && parsed.protocol === 'app:' && parsed.host === 'mantis') return true;
+  if (appOrigin === 'app://caliris' && parsed.protocol === 'app:' && parsed.host === 'caliris') return true;
   if (!['http:', 'https:'].includes(parsed.protocol)) return false;
   if (appOrigin && parsed.origin === appOrigin) return true;
   if (backendOrigin && parsed.origin === backendOrigin) return true;
@@ -329,7 +329,7 @@ function registerAppProtocol(rootDir) {
   protocol.handle('app', async (request) => {
     try {
       const url = new URL(request.url);
-      if (url.hostname !== 'mantis') {
+      if (url.hostname !== 'caliris') {
         return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
       }
       if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -589,10 +589,10 @@ function resolveSidecarCommand(commandSpec, backendDir, vars) {
 async function startBackend() {
   const backendDir = resolveBackendDir();
   const devMode = isDevMode();
-  const preferredPort = devMode ? (Number(process.env.MANTIS_BACKEND_PORT) || runtime.backend.port || 0) : 0;
+  const preferredPort = devMode ? (Number(process.env.CALIRIS_BACKEND_PORT) || runtime.backend.port || 0) : 0;
   const port = await getFreePort(preferredPort);
   if (preferredPort && port !== preferredPort) {
-    appendBackendLog(`[mantis] Port ${preferredPort} is in use; switched to port ${port}`);
+    appendBackendLog(`[caliris] Port ${preferredPort} is in use; switched to port ${port}`);
   }
   const token = crypto.randomBytes(24).toString('hex');
   let child;
@@ -602,24 +602,24 @@ async function startBackend() {
       port,
       host: '127.0.0.1',
     });
-    appendBackendLog(`[mantis] Starting backend sidecar (${cmd}) on 127.0.0.1:${port}`);
+    appendBackendLog(`[caliris] Starting backend sidecar (${cmd}) on 127.0.0.1:${port}`);
     child = spawn(cmd, args, {
       cwd: backendDir,
       env: {
         ...process.env,
         HOST: '127.0.0.1',
         PORT: String(port),
-        MANTIS_AUTH_TOKEN: token,
+        CALIRIS_AUTH_TOKEN: token,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } else {
     const entryFile = path.join(backendDir, runtime.backend.entry);
-    const guardFile = path.join(backendDir, 'mantis-guard.cjs');
+    const guardFile = path.join(backendDir, 'caliris-guard.cjs');
     const useGuard = !devMode && runtime.backend.auth !== false && fs.existsSync(guardFile);
     const args = useGuard ? ['-r', guardFile, entryFile] : [entryFile];
 
-    appendBackendLog(`[mantis] Starting backend (${runtime.backend.entry}) on 127.0.0.1:${port}`);
+    appendBackendLog(`[caliris] Starting backend (${runtime.backend.entry}) on 127.0.0.1:${port}`);
     child = spawn(process.execPath, args, {
       cwd: backendDir,
       env: {
@@ -627,7 +627,7 @@ async function startBackend() {
         ELECTRON_RUN_AS_NODE: '1',
         HOST: '127.0.0.1',
         PORT: String(port),
-        MANTIS_AUTH_TOKEN: token,
+        CALIRIS_AUTH_TOKEN: token,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -656,7 +656,7 @@ async function startBackend() {
     if (backendChild !== child) return;
     backendChild = null;
     if (isQuitting || isRestartingBackend) return;
-    appendBackendLog(`[mantis] Backend exited unexpectedly (code=${code}, signal=${signal})`);
+    appendBackendLog(`[caliris] Backend exited unexpectedly (code=${code}, signal=${signal})`);
     if (mainWindow && !mainWindow.isDestroyed()) {
       const tail = recentBackendLogs.slice(-15).join('\n');
       const logHint = `\n\nLog file: ${getBackendLogPath()}`;
@@ -673,7 +673,7 @@ async function startBackend() {
 
 function setupBackendDevWatcher(backendDir) {
   if (!isDevMode() || !runtime.backend || backendWatcher) return;
-  const reloadMarker = path.join(backendDir, '.mantis-reload');
+  const reloadMarker = path.join(backendDir, '.caliris-reload');
   let timer = null;
   let lastToken = '';
   const handleChange = () => {
@@ -713,7 +713,7 @@ function setupBackendDevWatcher(backendDir) {
   };
   try {
     backendWatcher = fs.watch(backendDir, (_event, filename) => {
-      if (!filename || filename === '.mantis-reload') handleChange();
+      if (!filename || filename === '.caliris-reload') handleChange();
     });
   } catch {}
 }
@@ -813,7 +813,7 @@ function setupContextMenu(win) {
         }
       } catch {}
     }
-    if (isDevMode() || process.env.MANTIS_OPEN_DEVTOOLS === '1') {
+    if (isDevMode() || process.env.CALIRIS_OPEN_DEVTOOLS === '1') {
       if (template.length) template.push({ type: 'separator' });
       template.push({
         label: 'Inspect Element',
@@ -827,7 +827,7 @@ function setupContextMenu(win) {
 }
 
 function storeFilePath() {
-  return path.join(app.getPath('userData'), 'mantis-store.json');
+  return path.join(app.getPath('userData'), 'caliris-store.json');
 }
 
 async function readStore() {
@@ -891,10 +891,10 @@ function getAutoUpdater() {
           : runtime.updater.url,
         notes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
       };
-      sendToMain('mantis:update-available', latestUpdateInfo);
+      sendToMain('caliris:update-available', latestUpdateInfo);
     });
     autoUpdater.on('update-not-available', (info) => {
-      sendToMain('mantis:updater:not-available', {
+      sendToMain('caliris:updater:not-available', {
         configured: true,
         available: false,
         currentVersion: runtime.version,
@@ -902,7 +902,7 @@ function getAutoUpdater() {
       });
     });
     autoUpdater.on('download-progress', (progress) => {
-      sendToMain('mantis:updater:progress', {
+      sendToMain('caliris:updater:progress', {
         percent: progress.percent,
         bytesPerSecond: progress.bytesPerSecond,
         transferred: progress.transferred,
@@ -911,13 +911,13 @@ function getAutoUpdater() {
     });
     autoUpdater.on('update-downloaded', (info) => {
       updateDownloaded = true;
-      sendToMain('mantis:updater:downloaded', {
+      sendToMain('caliris:updater:downloaded', {
         version: info.version,
         notes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
       });
     });
     autoUpdater.on('error', (err) => {
-      sendToMain('mantis:updater:error', { message: err?.message || String(err) });
+      sendToMain('caliris:updater:error', { message: err?.message || String(err) });
     });
     autoUpdaterInstance = autoUpdater;
     return autoUpdater;
@@ -948,9 +948,9 @@ async function checkForUpdatesViaApi() {
     notes: data.body || data.notes || '',
   };
   if (available) {
-    sendToMain('mantis:update-available', latestUpdateInfo);
+    sendToMain('caliris:update-available', latestUpdateInfo);
   } else {
-    sendToMain('mantis:updater:not-available', latestUpdateInfo);
+    sendToMain('caliris:updater:not-available', latestUpdateInfo);
   }
   return latestUpdateInfo;
 }
@@ -960,7 +960,7 @@ async function checkForUpdates() {
     return { configured: false, available: false, currentVersion: runtime.version };
   }
   const updater = getAutoUpdater();
-  if (updater && (app.isPackaged || process.env.MANTIS_FORCE_IN_APP_UPDATER === '1')) {
+  if (updater && (app.isPackaged || process.env.CALIRIS_FORCE_IN_APP_UPDATER === '1')) {
     if (!app.isPackaged) updater.forceDevUpdateConfig = true;
     try {
       const res = await updater.checkForUpdates();
@@ -1032,7 +1032,7 @@ function buildAppMenuTemplate(items) {
     } else if (item.action === 'close') {
       entry.click = () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); };
     } else {
-      entry.click = (menuItem) => sendToMain('mantis:menu:click', {
+      entry.click = (menuItem) => sendToMain('caliris:menu:click', {
         id: item.id || entry.label,
         label: entry.label,
         ...(entry.type === 'checkbox' || entry.type === 'radio' ? { checked: Boolean(menuItem?.checked) } : {}),
@@ -1113,7 +1113,7 @@ function buildTrayMenuTemplate(items) {
     else if (item.action === 'hide') entry.click = hideMainWindow;
     else if (item.action === 'quit') entry.click = () => { isQuitting = true; app.quit(); };
     else {
-      entry.click = () => sendToMain('mantis:tray:menu-click', {
+      entry.click = () => sendToMain('caliris:tray:menu-click', {
         id: item.id || entry.label,
         label: entry.label,
         ...(entry.type === 'checkbox' || entry.type === 'radio' ? { checked: entry.checked } : {}),
@@ -1135,13 +1135,13 @@ function setupTray() {
   tray.setToolTip(runtime.tray.tooltip || runtime.name);
   tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate(runtime.tray.menu)));
   tray.on('click', () => {
-    sendToMain('mantis:tray:click', {});
+    sendToMain('caliris:tray:click', {});
     toggleMainWindow();
   });
 }
 
 function secureStoreFilePath() {
-  return path.join(app.getPath('userData'), 'mantis-secure-store.json');
+  return path.join(app.getPath('userData'), 'caliris-secure-store.json');
 }
 
 function readSecureStoreData() {
@@ -1193,7 +1193,7 @@ function getDatabase(dbName) {
     return openDatabases.get(name);
   }
   const { DatabaseSync } = require('node:sqlite');
-  const dbDir = path.join(app.getPath('userData'), 'mantis-databases');
+  const dbDir = path.join(app.getPath('userData'), 'caliris-databases');
   fs.mkdirSync(dbDir, { recursive: true });
   const dbPath = path.join(dbDir, `${name}.db`);
   const db = new DatabaseSync(dbPath);
@@ -1347,11 +1347,11 @@ function registerIpc() {
   const assertTrusted = (event) => {
     const frameUrl = event.senderFrame?.url || '';
     if (!trustedWebContents.has(event.sender.id) || !isTrustedAppOrigin(frameUrl)) {
-      throw new Error(`Blocked Mantis IPC from untrusted origin: ${frameUrl}`);
+      throw new Error(`Blocked Caliris IPC from untrusted origin: ${frameUrl}`);
     }
   };
 
-  ipcMain.handle('mantis:app:info', (event) => {
+  ipcMain.handle('caliris:app:info', (event) => {
     assertTrusted(event);
     return {
       name: runtime.name,
@@ -1361,55 +1361,55 @@ function registerIpc() {
     };
   });
 
-  ipcMain.handle('mantis:app:getLaunchUrl', (event) => {
+  ipcMain.handle('caliris:app:getLaunchUrl', (event) => {
     assertTrusted(event);
     return pendingDeepLink;
   });
 
-  ipcMain.handle('mantis:app:getLaunchFile', (event) => {
+  ipcMain.handle('caliris:app:getLaunchFile', (event) => {
     assertTrusted(event);
     return pendingOpenFile;
   });
 
-  ipcMain.handle('mantis:app:getAutoLaunch', (event) => {
+  ipcMain.handle('caliris:app:getAutoLaunch', (event) => {
     assertTrusted(event);
     return Boolean(app.getLoginItemSettings().openAtLogin);
   });
 
-  ipcMain.handle('mantis:app:setAutoLaunch', (event, enabled) => {
+  ipcMain.handle('caliris:app:setAutoLaunch', (event, enabled) => {
     assertTrusted(event);
     app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
     return Boolean(app.getLoginItemSettings().openAtLogin);
   });
 
-  ipcMain.handle('mantis:app:quit', (event) => {
+  ipcMain.handle('caliris:app:quit', (event) => {
     assertTrusted(event);
     isQuitting = true;
     app.quit();
   });
 
-  ipcMain.handle('mantis:window:setTitle', (event, title) => {
+  ipcMain.handle('caliris:window:setTitle', (event, title) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) win.setTitle(String(title));
   });
 
-  ipcMain.handle('mantis:window:minimize', (event) => {
+  ipcMain.handle('caliris:window:minimize', (event) => {
     assertTrusted(event);
     BrowserWindow.fromWebContents(event.sender)?.minimize();
   });
 
-  ipcMain.handle('mantis:window:maximize', (event) => {
+  ipcMain.handle('caliris:window:maximize', (event) => {
     assertTrusted(event);
     BrowserWindow.fromWebContents(event.sender)?.maximize();
   });
 
-  ipcMain.handle('mantis:window:unmaximize', (event) => {
+  ipcMain.handle('caliris:window:unmaximize', (event) => {
     assertTrusted(event);
     BrowserWindow.fromWebContents(event.sender)?.unmaximize();
   });
 
-  ipcMain.handle('mantis:window:toggleMaximize', (event) => {
+  ipcMain.handle('caliris:window:toggleMaximize', (event) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) return;
@@ -1417,32 +1417,32 @@ function registerIpc() {
     else win.maximize();
   });
 
-  ipcMain.handle('mantis:window:close', (event) => {
+  ipcMain.handle('caliris:window:close', (event) => {
     assertTrusted(event);
     BrowserWindow.fromWebContents(event.sender)?.close();
   });
 
-  ipcMain.handle('mantis:window:setFullscreen', (event, fullscreen) => {
+  ipcMain.handle('caliris:window:setFullscreen', (event, fullscreen) => {
     assertTrusted(event);
     BrowserWindow.fromWebContents(event.sender)?.setFullScreen(Boolean(fullscreen));
   });
 
-  ipcMain.handle('mantis:window:isMaximized', (event) => {
+  ipcMain.handle('caliris:window:isMaximized', (event) => {
     assertTrusted(event);
     return Boolean(BrowserWindow.fromWebContents(event.sender)?.isMaximized());
   });
 
-  ipcMain.handle('mantis:window:isFocused', (event) => {
+  ipcMain.handle('caliris:window:isFocused', (event) => {
     assertTrusted(event);
     return Boolean(BrowserWindow.fromWebContents(event.sender)?.isFocused());
   });
 
-  ipcMain.handle('mantis:window:isFullscreen', (event) => {
+  ipcMain.handle('caliris:window:isFullscreen', (event) => {
     assertTrusted(event);
     return Boolean(BrowserWindow.fromWebContents(event.sender)?.isFullScreen());
   });
 
-  ipcMain.handle('mantis:windows:open', async (event, options = {}) => {
+  ipcMain.handle('caliris:windows:open', async (event, options = {}) => {
     assertTrusted(event);
     const id = typeof options.id === 'string' && options.id.trim() ? options.id.trim() : crypto.randomUUID();
     if (id === 'main') throw new Error('Window id "main" is reserved');
@@ -1461,7 +1461,7 @@ function registerIpc() {
       }
       targetUrl = options.url;
     } else {
-      const base = appOrigin || 'app://mantis';
+      const base = appOrigin || 'app://caliris';
       const rel = typeof options.path === 'string' && options.path ? options.path : '/';
       const normalized = rel.startsWith('/') ? rel : `/${rel}`;
       targetUrl = `${base}${normalized}`;
@@ -1511,7 +1511,7 @@ function registerIpc() {
     return { id, title: win.getTitle() };
   });
 
-  ipcMain.handle('mantis:windows:list', (event) => {
+  ipcMain.handle('caliris:windows:list', (event) => {
     assertTrusted(event);
     const list = [];
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1525,7 +1525,7 @@ function registerIpc() {
     return list;
   });
 
-  ipcMain.handle('mantis:windows:focus', (event, id) => {
+  ipcMain.handle('caliris:windows:focus', (event, id) => {
     assertTrusted(event);
     const target = id === 'main' ? mainWindow : windowRegistry.get(String(id));
     if (!target || target.isDestroyed()) return false;
@@ -1535,7 +1535,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:windows:close', (event, id) => {
+  ipcMain.handle('caliris:windows:close', (event, id) => {
     assertTrusted(event);
     const target = id === 'main' ? mainWindow : windowRegistry.get(String(id));
     if (!target || target.isDestroyed()) return false;
@@ -1543,28 +1543,28 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:windows:send', (event, targetId, channel, payload) => {
+  ipcMain.handle('caliris:windows:send', (event, targetId, channel, payload) => {
     assertTrusted(event);
     const fromId = windowIdForWebContents(event.sender) || 'unknown';
     const message = { fromId, channel: String(channel), payload };
     if (targetId === 'all') {
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id !== event.sender.id) {
-        mainWindow.webContents.send('mantis:windows:message', message);
+        mainWindow.webContents.send('caliris:windows:message', message);
       }
       for (const win of windowRegistry.values()) {
         if (!win.isDestroyed() && win.webContents.id !== event.sender.id) {
-          win.webContents.send('mantis:windows:message', message);
+          win.webContents.send('caliris:windows:message', message);
         }
       }
       return true;
     }
     const target = targetId === 'main' ? mainWindow : windowRegistry.get(String(targetId));
     if (!target || target.isDestroyed()) return false;
-    target.webContents.send('mantis:windows:message', message);
+    target.webContents.send('caliris:windows:message', message);
     return true;
   });
 
-  ipcMain.handle('mantis:dialog:openFile', async (event, options = {}) => {
+  ipcMain.handle('caliris:dialog:openFile', async (event, options = {}) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     const props = Array.isArray(options.properties)
@@ -1583,7 +1583,7 @@ function registerIpc() {
     return result;
   });
 
-  ipcMain.handle('mantis:dialog:saveFile', async (event, options = {}) => {
+  ipcMain.handle('caliris:dialog:saveFile', async (event, options = {}) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     const safeOpts = {
@@ -1598,7 +1598,7 @@ function registerIpc() {
     return result;
   });
 
-  ipcMain.handle('mantis:dialog:message', async (event, options = {}) => {
+  ipcMain.handle('caliris:dialog:message', async (event, options = {}) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     const safeOpts = {
@@ -1611,17 +1611,17 @@ function registerIpc() {
     return dialog.showMessageBox(win, safeOpts);
   });
 
-  ipcMain.handle('mantis:clipboard:readText', (event) => {
+  ipcMain.handle('caliris:clipboard:readText', (event) => {
     assertTrusted(event);
     return clipboard.readText();
   });
 
-  ipcMain.handle('mantis:clipboard:writeText', (event, text) => {
+  ipcMain.handle('caliris:clipboard:writeText', (event, text) => {
     assertTrusted(event);
     clipboard.writeText(String(text ?? ''));
   });
 
-  ipcMain.handle('mantis:shell:openExternal', (event, targetUrl) => {
+  ipcMain.handle('caliris:shell:openExternal', (event, targetUrl) => {
     assertTrusted(event);
     const parsed = new URL(String(targetUrl));
     if (!['http:', 'https:'].includes(parsed.protocol)) {
@@ -1630,13 +1630,13 @@ function registerIpc() {
     return shell.openExternal(parsed.toString());
   });
 
-  ipcMain.handle('mantis:store:get', async (event, key) => {
+  ipcMain.handle('caliris:store:get', async (event, key) => {
     assertTrusted(event);
     const data = await readStore();
     return Object.prototype.hasOwnProperty.call(data, String(key)) ? data[String(key)] : null;
   });
 
-  ipcMain.handle('mantis:store:set', async (event, key, value) => {
+  ipcMain.handle('caliris:store:set', async (event, key, value) => {
     assertTrusted(event);
     const data = await readStore();
     data[String(key)] = value;
@@ -1644,7 +1644,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:store:delete', async (event, key) => {
+  ipcMain.handle('caliris:store:delete', async (event, key) => {
     assertTrusted(event);
     const data = await readStore();
     delete data[String(key)];
@@ -1652,28 +1652,28 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:store:clear', async (event) => {
+  ipcMain.handle('caliris:store:clear', async (event) => {
     assertTrusted(event);
     await writeStore({});
     return true;
   });
 
-  ipcMain.handle('mantis:store:keys', async (event) => {
+  ipcMain.handle('caliris:store:keys', async (event) => {
     assertTrusted(event);
     return Object.keys(await readStore());
   });
 
-  ipcMain.handle('mantis:store:all', async (event) => {
+  ipcMain.handle('caliris:store:all', async (event) => {
     assertTrusted(event);
     return readStore();
   });
 
-  ipcMain.handle('mantis:notifications:isSupported', (event) => {
+  ipcMain.handle('caliris:notifications:isSupported', (event) => {
     assertTrusted(event);
     return Notification.isSupported();
   });
 
-  ipcMain.handle('mantis:notifications:show', (event, options = {}) => {
+  ipcMain.handle('caliris:notifications:show', (event, options = {}) => {
     assertTrusted(event);
     if (!Notification.isSupported()) return { shown: false, id: null };
     const id = typeof options.id === 'string' && options.id ? options.id : crypto.randomUUID();
@@ -1691,32 +1691,32 @@ function registerIpc() {
         mainWindow.show();
         mainWindow.focus();
       }
-      sendToMain('mantis:notification-click', { id });
+      sendToMain('caliris:notification-click', { id });
     });
     note.show();
     return { shown: true, id };
   });
 
-  ipcMain.handle('mantis:fs:userDataPath', (event) => {
+  ipcMain.handle('caliris:fs:userDataPath', (event) => {
     assertTrusted(event);
     const root = userDataFilesRoot();
     fs.mkdirSync(root, { recursive: true });
     return root;
   });
 
-  ipcMain.handle('mantis:fs:exists', (event, filePath) => {
+  ipcMain.handle('caliris:fs:exists', (event, filePath) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     return fs.existsSync(target);
   });
 
-  ipcMain.handle('mantis:fs:readText', async (event, filePath) => {
+  ipcMain.handle('caliris:fs:readText', async (event, filePath) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     return fsp.readFile(target, 'utf8');
   });
 
-  ipcMain.handle('mantis:fs:writeText', async (event, filePath, content) => {
+  ipcMain.handle('caliris:fs:writeText', async (event, filePath, content) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     await fsp.mkdir(path.dirname(target), { recursive: true });
@@ -1724,14 +1724,14 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:fs:readBytes', async (event, filePath) => {
+  ipcMain.handle('caliris:fs:readBytes', async (event, filePath) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     const buf = await fsp.readFile(target);
     return new Uint8Array(buf);
   });
 
-  ipcMain.handle('mantis:fs:writeBytes', async (event, filePath, data) => {
+  ipcMain.handle('caliris:fs:writeBytes', async (event, filePath, data) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     let buf;
@@ -1749,7 +1749,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:fs:remove', async (event, filePath) => {
+  ipcMain.handle('caliris:fs:remove', async (event, filePath) => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(filePath);
     if (grantedDirs.has(target)) throw new Error('Cannot remove a granted directory root');
@@ -1757,7 +1757,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:fs:list', async (event, dirPath = '') => {
+  ipcMain.handle('caliris:fs:list', async (event, dirPath = '') => {
     assertTrusted(event);
     const target = resolveAuthorizedFsPath(dirPath ?? '', { allowRootDir: true });
     const entries = await fsp.readdir(target, { withFileTypes: true });
@@ -1773,27 +1773,27 @@ function registerIpc() {
     return results;
   });
 
-  ipcMain.handle('mantis:tray:setTooltip', (event, tooltip) => {
+  ipcMain.handle('caliris:tray:setTooltip', (event, tooltip) => {
     assertTrusted(event);
     if (!tray) return false;
     tray.setToolTip(String(tooltip ?? ''));
     return true;
   });
 
-  ipcMain.handle('mantis:tray:setMenu', (event, items) => {
+  ipcMain.handle('caliris:tray:setMenu', (event, items) => {
     assertTrusted(event);
     if (!tray) return false;
     tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate(items)));
     return true;
   });
 
-  ipcMain.handle('mantis:app:setBadgeCount', (event, count) => {
+  ipcMain.handle('caliris:app:setBadgeCount', (event, count) => {
     assertTrusted(event);
     const n = Math.max(0, Math.floor(Number(count) || 0));
     return app.setBadgeCount(n);
   });
 
-  ipcMain.handle('mantis:window:setProgressBar', (event, progress) => {
+  ipcMain.handle('caliris:window:setProgressBar', (event, progress) => {
     assertTrusted(event);
     const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
     if (!win || win.isDestroyed()) return false;
@@ -1802,12 +1802,12 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:secureStore:isAvailable', (event) => {
+  ipcMain.handle('caliris:secureStore:isAvailable', (event) => {
     assertTrusted(event);
     return safeStorage.isEncryptionAvailable();
   });
 
-  ipcMain.handle('mantis:secureStore:get', (event, key) => {
+  ipcMain.handle('caliris:secureStore:get', (event, key) => {
     assertTrusted(event);
     const safeKey = normalizeSecureKey(key);
     const store = readSecureStoreData();
@@ -1818,7 +1818,7 @@ function registerIpc() {
     return safeStorage.decryptString(Buffer.from(store[safeKey], 'base64'));
   });
 
-  ipcMain.handle('mantis:secureStore:set', (event, key, value) => {
+  ipcMain.handle('caliris:secureStore:set', (event, key, value) => {
     assertTrusted(event);
     const safeKey = normalizeSecureKey(key);
     if (!safeStorage.isEncryptionAvailable()) {
@@ -1831,7 +1831,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:secureStore:delete', (event, key) => {
+  ipcMain.handle('caliris:secureStore:delete', (event, key) => {
     assertTrusted(event);
     const safeKey = normalizeSecureKey(key);
     const store = readSecureStoreData();
@@ -1841,39 +1841,39 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:secureStore:keys', (event) => {
+  ipcMain.handle('caliris:secureStore:keys', (event) => {
     assertTrusted(event);
     return Object.keys(readSecureStoreData());
   });
 
-  ipcMain.handle('mantis:secureStore:clear', (event) => {
+  ipcMain.handle('caliris:secureStore:clear', (event) => {
     assertTrusted(event);
     writeSecureStoreData({});
     return true;
   });
 
-  ipcMain.handle('mantis:db:query', (event, sql, params, dbName) => {
+  ipcMain.handle('caliris:db:query', (event, sql, params, dbName) => {
     assertTrusted(event);
     assertSafeSql(sql);
     const db = getDatabase(dbName);
     return executeStatement(db.prepare(sql), 'all', params);
   });
 
-  ipcMain.handle('mantis:db:get', (event, sql, params, dbName) => {
+  ipcMain.handle('caliris:db:get', (event, sql, params, dbName) => {
     assertTrusted(event);
     assertSafeSql(sql);
     const db = getDatabase(dbName);
     return executeStatement(db.prepare(sql), 'get', params) ?? null;
   });
 
-  ipcMain.handle('mantis:db:run', (event, sql, params, dbName) => {
+  ipcMain.handle('caliris:db:run', (event, sql, params, dbName) => {
     assertTrusted(event);
     assertSafeSql(sql);
     const db = getDatabase(dbName);
     return serializeRunResult(executeStatement(db.prepare(sql), 'run', params));
   });
 
-  ipcMain.handle('mantis:db:exec', (event, sql, dbName) => {
+  ipcMain.handle('caliris:db:exec', (event, sql, dbName) => {
     assertTrusted(event);
     assertSafeSql(sql);
     const db = getDatabase(dbName);
@@ -1881,7 +1881,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:db:transaction', (event, statements, dbName) => {
+  ipcMain.handle('caliris:db:transaction', (event, statements, dbName) => {
     assertTrusted(event);
     if (!Array.isArray(statements)) {
       throw new Error('Transaction statements must be an array of { sql, params }.');
@@ -1905,7 +1905,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('mantis:db:tables', (event, dbName) => {
+  ipcMain.handle('caliris:db:tables', (event, dbName) => {
     assertTrusted(event);
     const db = getDatabase(dbName);
     const rows = db
@@ -1914,12 +1914,12 @@ function registerIpc() {
     return rows.map((row) => row.name);
   });
 
-  ipcMain.handle('mantis:db:migrate', (event, migrations, dbName) => {
+  ipcMain.handle('caliris:db:migrate', (event, migrations, dbName) => {
     assertTrusted(event);
     return runDatabaseMigrations(migrations, dbName);
   });
 
-  ipcMain.handle('mantis:menu:set', (event, items) => {
+  ipcMain.handle('caliris:menu:set', (event, items) => {
     assertTrusted(event);
     if (items === null) {
       setupDefaultMenu();
@@ -1936,12 +1936,12 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:theme:get', (event) => {
+  ipcMain.handle('caliris:theme:get', (event) => {
     assertTrusted(event);
     return getThemeState();
   });
 
-  ipcMain.handle('mantis:theme:setSource', (event, source) => {
+  ipcMain.handle('caliris:theme:setSource', (event, source) => {
     assertTrusted(event);
     if (!['system', 'light', 'dark'].includes(source)) {
       throw new Error('Theme source must be "system", "light", or "dark".');
@@ -1950,7 +1950,7 @@ function registerIpc() {
     return getThemeState();
   });
 
-  ipcMain.handle('mantis:power:preventDisplaySleep', (event, enabled) => {
+  ipcMain.handle('caliris:power:preventDisplaySleep', (event, enabled) => {
     assertTrusted(event);
     if (Boolean(enabled)) {
       if (displaySleepBlockerId === null || !powerSaveBlocker.isStarted(displaySleepBlockerId)) {
@@ -1965,7 +1965,7 @@ function registerIpc() {
     return false;
   });
 
-  ipcMain.handle('mantis:shortcuts:register', (event, accelerator, id) => {
+  ipcMain.handle('caliris:shortcuts:register', (event, accelerator, id) => {
     assertTrusted(event);
     if (typeof accelerator !== 'string' || !accelerator.trim()) {
       throw new Error('Shortcut accelerator must be a non-empty string.');
@@ -1976,7 +1976,7 @@ function registerIpc() {
     }
     const shortcutId = typeof id === 'string' && id ? id : accelerator;
     const ok = globalShortcut.register(accelerator, () => {
-      sendToMain('mantis:shortcuts:trigger', { accelerator, id: shortcutId });
+      sendToMain('caliris:shortcuts:trigger', { accelerator, id: shortcutId });
     });
     if (ok) {
       registeredShortcuts.set(accelerator, shortcutId);
@@ -1984,32 +1984,32 @@ function registerIpc() {
     return ok;
   });
 
-  ipcMain.handle('mantis:shortcuts:unregister', (event, accelerator) => {
+  ipcMain.handle('caliris:shortcuts:unregister', (event, accelerator) => {
     assertTrusted(event);
     if (typeof accelerator !== 'string' || !accelerator.trim()) return false;
     globalShortcut.unregister(accelerator);
     return registeredShortcuts.delete(accelerator);
   });
 
-  ipcMain.handle('mantis:shortcuts:unregisterAll', (event) => {
+  ipcMain.handle('caliris:shortcuts:unregisterAll', (event) => {
     assertTrusted(event);
     globalShortcut.unregisterAll();
     registeredShortcuts.clear();
     return true;
   });
 
-  ipcMain.handle('mantis:shortcuts:isRegistered', (event, accelerator) => {
+  ipcMain.handle('caliris:shortcuts:isRegistered', (event, accelerator) => {
     assertTrusted(event);
     if (typeof accelerator !== 'string' || !accelerator.trim()) return false;
     return globalShortcut.isRegistered(accelerator);
   });
 
-  ipcMain.handle('mantis:updater:check', async (event) => {
+  ipcMain.handle('caliris:updater:check', async (event) => {
     assertTrusted(event);
     return checkForUpdates();
   });
 
-  ipcMain.handle('mantis:updater:download', async (event) => {
+  ipcMain.handle('caliris:updater:download', async (event) => {
     assertTrusted(event);
     const updater = getAutoUpdater();
     if (!updater) return false;
@@ -2017,7 +2017,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:updater:install', (event) => {
+  ipcMain.handle('caliris:updater:install', (event) => {
     assertTrusted(event);
     const updater = getAutoUpdater();
     if (!updater || !updateDownloaded) return false;
@@ -2026,7 +2026,7 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('mantis:updater:openDownload', async (event) => {
+  ipcMain.handle('caliris:updater:openDownload', async (event) => {
     assertTrusted(event);
     if (!latestUpdateInfo?.releaseUrl) return false;
     await shell.openExternal(latestUpdateInfo.releaseUrl);
@@ -2040,7 +2040,7 @@ function registerBackendTokenHook() {
       try {
         const u = new URL(details.url);
         if ((u.protocol === 'http:' || u.protocol === 'ws:') && u.host === backendHost) {
-          details.requestHeaders['x-mantis-token'] = backendToken;
+          details.requestHeaders['x-caliris-token'] = backendToken;
         }
       } catch {}
     }
@@ -2156,15 +2156,15 @@ async function createWindow() {
   };
   win.on('resize', scheduleSave);
   win.on('move', scheduleSave);
-  win.on('focus', () => sendToMain('mantis:window:focus', { focused: true }));
-  win.on('blur', () => sendToMain('mantis:window:blur', { focused: false }));
+  win.on('focus', () => sendToMain('caliris:window:focus', { focused: true }));
+  win.on('blur', () => sendToMain('caliris:window:blur', { focused: false }));
   win.on('maximize', () => {
     scheduleSave();
-    sendToMain('mantis:window:maximize-change', { maximized: true });
+    sendToMain('caliris:window:maximize-change', { maximized: true });
   });
   win.on('unmaximize', () => {
     scheduleSave();
-    sendToMain('mantis:window:maximize-change', { maximized: false });
+    sendToMain('caliris:window:maximize-change', { maximized: false });
   });
 
   const revealMainWindow = () => {
@@ -2188,13 +2188,13 @@ async function createWindow() {
 
   attachWindowGuards(win, { allowPopups: Boolean(runtime.allowPopups), allowContextMenu: true });
 
-  if (process.env.MANTIS_OPEN_DEVTOOLS === '1') {
+  if (process.env.CALIRIS_OPEN_DEVTOOLS === '1') {
     win.webContents.openDevTools({ mode: 'detach' });
   }
 
-  if (process.env.MANTIS_SMOKE_TEST === '1') {
+  if (process.env.CALIRIS_SMOKE_TEST === '1') {
     win.webContents.once('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
-      console.error(`MANTIS_SMOKE_FAIL: failed to load ${validatedURL} (${errorCode}: ${errorDescription})`);
+      console.error(`CALIRIS_SMOKE_FAIL: failed to load ${validatedURL} (${errorCode}: ${errorDescription})`);
       isQuitting = true;
       app.exit(1);
     });
@@ -2202,13 +2202,13 @@ async function createWindow() {
       const currentUrl = win.webContents.getURL();
       if (!currentUrl || currentUrl.startsWith('data:')) return;
       try {
-        const bridgeReady = await win.webContents.executeJavaScript('Boolean(window.mantis && window.mantis.isMantis)');
-        if (!bridgeReady) throw new Error('window.mantis bridge missing');
-        console.log(`MANTIS_SMOKE_OK:${JSON.stringify({ origin: appOrigin, hasBackend: Boolean(runtime.backend), title: win.getTitle() })}`);
+        const bridgeReady = await win.webContents.executeJavaScript('Boolean(window.caliris && window.caliris.isCaliris)');
+        if (!bridgeReady) throw new Error('window.caliris bridge missing');
+        console.log(`CALIRIS_SMOKE_OK:${JSON.stringify({ origin: appOrigin, hasBackend: Boolean(runtime.backend), title: win.getTitle() })}`);
         isQuitting = true;
         app.quit();
       } catch (smokeErr) {
-        console.error(`MANTIS_SMOKE_FAIL: ${smokeErr.message}`);
+        console.error(`CALIRIS_SMOKE_FAIL: ${smokeErr.message}`);
         isQuitting = true;
         app.exit(1);
       }
@@ -2233,16 +2233,16 @@ async function createWindow() {
       appOrigin = new URL(runtime.devUrl).origin;
       await win.loadURL(runtime.devUrl);
     } else if (!runtime.backend) {
-      appOrigin = 'app://mantis';
-      await win.loadURL('app://mantis/');
+      appOrigin = 'app://caliris';
+      await win.loadURL('app://caliris/');
     }
     setTimeout(() => {
       if (!win.isDestroyed() && !win.isVisible()) revealMainWindow();
     }, 1500).unref();
   } catch (error) {
     closeSplashWindow();
-    if (process.env.MANTIS_SMOKE_TEST === '1') {
-      console.error(`MANTIS_SMOKE_FAIL: ${error.message}`);
+    if (process.env.CALIRIS_SMOKE_TEST === '1') {
+      console.error(`CALIRIS_SMOKE_FAIL: ${error.message}`);
       isQuitting = true;
       app.exit(1);
       return;
@@ -2277,17 +2277,17 @@ app.whenReady().then(async () => {
   if (isDevMode()) {
     try {
       fs.writeFileSync(
-        path.join(__dirname, '.mantis-dev-state.json'),
-        JSON.stringify({ databasesDir: path.join(app.getPath('userData'), 'mantis-databases') })
+        path.join(__dirname, '.caliris-dev-state.json'),
+        JSON.stringify({ databasesDir: path.join(app.getPath('userData'), 'caliris-databases') })
       );
     } catch {}
   }
 
-  nativeTheme.on('updated', () => sendToMain('mantis:theme:change', getThemeState()));
-  powerMonitor.on('suspend', () => sendToMain('mantis:power:suspend', {}));
-  powerMonitor.on('resume', () => sendToMain('mantis:power:resume', {}));
-  powerMonitor.on('lock-screen', () => sendToMain('mantis:power:lock', {}));
-  powerMonitor.on('unlock-screen', () => sendToMain('mantis:power:unlock', {}));
+  nativeTheme.on('updated', () => sendToMain('caliris:theme:change', getThemeState()));
+  powerMonitor.on('suspend', () => sendToMain('caliris:power:suspend', {}));
+  powerMonitor.on('resume', () => sendToMain('caliris:power:resume', {}));
+  powerMonitor.on('lock-screen', () => sendToMain('caliris:power:lock', {}));
+  powerMonitor.on('unlock-screen', () => sendToMain('caliris:power:unlock', {}));
 
   const userMainPath = path.join(__dirname, 'user-main.cjs');
   const buildUserContext = () => ({

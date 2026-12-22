@@ -24,12 +24,12 @@ const {
   findPackagedExecutable,
   getAvailablePort,
   pruneElectronLocales,
-} = require('../src/mantis.cjs');
+} = require('../src/caliris.cjs');
 
 const execFileAsync = promisify(execFile);
 
 async function fixture(files) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-test-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-test-'));
   for (const [name, content] of Object.entries(files)) {
     const file = path.join(root, name);
     await fs.mkdir(path.dirname(file), { recursive: true });
@@ -38,7 +38,7 @@ async function fixture(files) {
   return root;
 }
 
-test('a plain web folder needs no package.json or Mantis config', async (t) => {
+test('a plain web folder needs no package.json or Caliris config', async (t) => {
   const project = await fixture({
     'index.html': '<!doctype html><title>Sample</title><h1>Ready</h1>',
     'style.css': 'h1 { color: green; }',
@@ -53,12 +53,12 @@ test('a plain web folder needs no package.json or Mantis config', async (t) => {
   assert.equal(existsSync(path.join(result.generated, 'frontend', '.env')), false);
   assert.equal(existsSync(path.join(result.generated, 'main.js')), true);
   assert.equal(existsSync(path.join(result.generated, 'preload.js')), true);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.backend, null);
 });
 
 test('rejects a frontend symlink outside the project', { skip: process.platform === 'win32' }, async (t) => {
-  const project = await fixture({ 'mantis.config.json': JSON.stringify({ frontendDist: 'output' }) });
+  const project = await fixture({ 'caliris.config.json': JSON.stringify({ frontendDist: 'output' }) });
   const external = await fixture({ 'index.html': '<h1>Outside</h1>' });
   t.after(() => Promise.all([fs.rm(project, { recursive: true, force: true }), fs.rm(external, { recursive: true, force: true })]));
   await fs.symlink(external, path.join(project, 'output'));
@@ -71,17 +71,17 @@ test('does not overwrite an unrelated output directory', async (t) => {
   await fs.mkdir(out);
   await fs.writeFile(path.join(out, 'important.txt'), 'keep');
   t.after(() => fs.rm(project, { recursive: true, force: true }));
-  await assert.rejects(build(project, out), /was not created by Mantis/);
+  await assert.rejects(build(project, out), /was not created by Caliris/);
   assert.equal(await fs.readFile(path.join(out, 'important.txt'), 'utf8'), 'keep');
 });
 
-test('supports custom mantis.config.json and sanitizes numeric project names', async (t) => {
-  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-num-'));
+test('supports custom caliris.config.json and sanitizes numeric project names', async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-num-'));
   const project = path.join(parent, '2048');
   await fs.mkdir(path.join(project, 'web-output'), { recursive: true });
   await fs.writeFile(path.join(project, 'web-output', 'index.html'), '<h1>2048</h1>');
   await fs.writeFile(
-    path.join(project, 'mantis.config.json'),
+    path.join(project, 'caliris.config.json'),
     JSON.stringify({
       frontendDist: 'web-output',
       buildCommand: [process.execPath, '-e', 'require("node:fs").writeFileSync("web-output/built.txt", "ok")'],
@@ -89,7 +89,7 @@ test('supports custom mantis.config.json and sanitizes numeric project names', a
   );
   t.after(() => fs.rm(parent, { recursive: true, force: true }));
   const result = await prepare(project);
-  assert.equal(result.identifier, 'app.mantis.app');
+  assert.equal(result.identifier, 'app.caliris.app');
   assert.equal(existsSync(path.join(result.generated, 'frontend', 'built.txt')), true);
 });
 
@@ -97,13 +97,13 @@ test('rejects invalid config values and path traversal', async (t) => {
   const project = await fixture({ 'index.html': '<h1>Hi</h1>' });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ version: 'v1' }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ version: 'v1' }));
   await assert.rejects(prepare(project), /major\.minor\.patch/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ identifier: 'app..bad' }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ identifier: 'app..bad' }));
   await assert.rejects(prepare(project), /Invalid app identifier/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ frontendDist: '../outside' }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ frontendDist: '../outside' }));
   await assert.rejects(prepare(project), /inside the project/);
 });
 
@@ -113,7 +113,7 @@ test('allows backend: false to skip Express auto-detection', async (t) => {
     'node_modules/.keep': '',
     'server.js': 'console.log("unused");',
     'index.html': '<h1>Static UI</h1>',
-    'mantis.config.json': JSON.stringify({ backend: false }),
+    'caliris.config.json': JSON.stringify({ backend: false }),
   });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
   const result = await prepare(project);
@@ -128,7 +128,7 @@ test('runs buildCommand before checking backend.entry, bundles JS with esbuild, 
     'node_modules/pure-js/index.js': 'module.exports = "bundled";',
     'node_modules/native-addon/build/Release/addon.node': 'binary',
     'node_modules/native-addon/package.json': '{"name":"native-addon"}',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'Built Backend',
       buildCommand: [
         process.execPath,
@@ -142,24 +142,24 @@ test('runs buildCommand before checking backend.entry, bundles JS with esbuild, 
 
   const result = await prepare(project);
   assert.equal(result.backend.entry, 'dist/server.js');
-  assert.equal(existsSync(path.join(result.generated, 'backend', 'mantis-server.cjs')), true);
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'caliris-server.cjs')), true);
   assert.equal(existsSync(path.join(result.generated, 'backend', 'public', 'hello.txt')), true);
   assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'pure-js')), false);
   assert.equal(existsSync(path.join(result.generated, 'backend', 'node_modules', 'native-addon', 'build', 'Release', 'addon.node')), true);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
-  assert.deepEqual(runtime.backend, { entry: 'mantis-server.cjs' });
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
+  assert.deepEqual(runtime.backend, { entry: 'caliris-server.cjs' });
 });
 
 test('supports SVG icons, tray, singleInstance, protocol, and updater config', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Pro</h1>',
     'logo.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#3ddc97"/></svg>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       icon: 'logo.svg',
       tray: { icon: 'logo.svg', tooltip: 'My Tray', hideOnClose: true },
       singleInstance: true,
       protocol: 'myapp',
-      updater: { github: 'loftytechlabs-dev/mantis', autoCheck: false },
+      updater: { github: 'loftytechlabs-dev/caliris', autoCheck: false },
     }),
   });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
@@ -169,11 +169,11 @@ test('supports SVG icons, tray, singleInstance, protocol, and updater config', a
   assert.equal(existsSync(path.join(result.generated, 'icon.icns')), true);
   assert.equal(existsSync(path.join(result.generated, 'icon.ico')), true);
   assert.equal(existsSync(path.join(result.generated, 'tray-icon.png')), true);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.singleInstance, true);
   assert.equal(runtime.protocol, 'myapp');
   assert.deepEqual(runtime.tray, { enabled: true, tooltip: 'My Tray', hideOnClose: true, icon: 'logo.svg' });
-  assert.deepEqual(runtime.updater, { github: 'loftytechlabs-dev/mantis', url: null, autoCheck: false });
+  assert.deepEqual(runtime.updater, { github: 'loftytechlabs-dev/caliris', url: null, autoCheck: false });
 });
 
 test('auto-detects Next.js and Astro dev commands and initCi generates workflow', async (t) => {
@@ -199,15 +199,15 @@ test('auto-detects Next.js and Astro dev commands and initCi generates workflow'
   const workflow = await initCi(nextProject);
   assert.equal(existsSync(workflow), true);
   const yaml = await fs.readFile(workflow, 'utf8');
-  assert.match(yaml, /mantis doctor/);
-  assert.match(yaml, /mantis build --installer/);
-  assert.match(yaml, /MANTIS_MAC_IDENTITY/);
+  assert.match(yaml, /caliris doctor/);
+  assert.match(yaml, /caliris build --installer/);
+  assert.match(yaml, /CALIRIS_MAC_IDENTITY/);
 });
 
-test('configures window options and allowedOrigins in mantis.runtime.json', async (t) => {
+test('configures window options and allowedOrigins in caliris.runtime.json', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Bridge</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       window: { title: 'Custom Window', width: 1280, height: 800, resizable: false, decorations: true },
       allowedOrigins: ['https://api.example.com/v1'],
     }),
@@ -215,7 +215,7 @@ test('configures window options and allowedOrigins in mantis.runtime.json', asyn
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const result = await prepare(project);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.window.title, 'Custom Window');
   assert.equal(runtime.window.width, 1280);
   assert.equal(runtime.window.resizable, false);
@@ -238,7 +238,7 @@ test('prepares dev mode for Vite projects without running production build', asy
   const result = await prepare(project, { mode: 'dev' });
   assert.equal(result.devUrl, 'http://localhost:5173');
   assert.deepEqual(result.devCommand, ['npm', 'run', 'dev']);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.devUrl, 'http://localhost:5173');
   assert.equal(runtime.devMode, true);
 });
@@ -247,17 +247,17 @@ test('rejects invalid window and allowedOrigins config', async (t) => {
   const project = await fixture({ 'index.html': '<h1>Hi</h1>' });
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ window: { width: -10 } }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ window: { width: -10 } }));
   await assert.rejects(prepare(project), /positive integer/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ allowedOrigins: ['ftp://bad.example'] }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ allowedOrigins: ['ftp://bad.example'] }));
   await assert.rejects(prepare(project), /http or https/);
 });
 
 test('CLI prints help, reports unknown flags, and setup verifies runtime', async () => {
-  const cli = path.resolve(__dirname, '..', 'bin', 'mantis.cjs');
+  const cli = path.resolve(__dirname, '..', 'bin', 'caliris.cjs');
   const { stdout } = await execFileAsync(process.execPath, [cli, '--help']);
-  assert.match(stdout, /Usage: mantis \[build\|prepare\|dev\|mobile\|preview\|setup\|init\|create\|doctor\|eject\|init-ci\]/);
+  assert.match(stdout, /Usage: caliris \[build\|prepare\|dev\|mobile\|preview\|setup\|init\|create\|doctor\|eject\|init-ci\]/);
   assert.match(stdout, /--mobile/);
   assert.match(stdout, /--port/);
   assert.match(stdout, /--tunnel/);
@@ -272,18 +272,18 @@ test('CLI prints help, reports unknown flags, and setup verifies runtime', async
 
 test('findPackagedExecutable locates macOS .app binary and returns null when missing', async (t) => {
   const project = await fixture({
-    'mantis-dist/macos/Demo.app/Contents/MacOS/Demo': '#!/bin/sh\n',
+    'caliris-dist/macos/Demo.app/Contents/MacOS/Demo': '#!/bin/sh\n',
   });
   const emptyProject = await fixture({ 'index.html': '<h1>No build</h1>' });
   t.after(() => Promise.all([
     fs.rm(project, { recursive: true, force: true }),
     fs.rm(emptyProject, { recursive: true, force: true }),
   ]));
-  const found = await findPackagedExecutable(project, path.join(project, 'mantis-dist'));
+  const found = await findPackagedExecutable(project, path.join(project, 'caliris-dist'));
   if (process.platform === 'darwin') {
-    assert.equal(found, path.join(project, 'mantis-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo'));
+    assert.equal(found, path.join(project, 'caliris-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo'));
   }
-  assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'mantis-dist')), null);
+  assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'caliris-dist')), null);
 });
 
 test('supports hybrid Vite + Express dev mode, backend.port/auth, and window.rememberState', async (t) => {
@@ -297,7 +297,7 @@ test('supports hybrid Vite + Express dev mode, backend.port/auth, and window.rem
     }),
     'node_modules/.keep': '',
     'server.js': 'console.log("backend");',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       window: { rememberState: false },
       backend: { entry: 'server.js', port: 4312, auth: false },
     }),
@@ -306,28 +306,28 @@ test('supports hybrid Vite + Express dev mode, backend.port/auth, and window.rem
 
   const result = await prepare(project, { mode: 'dev' });
   assert.equal(result.devUrl, 'http://localhost:5173');
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.devMode, true);
   assert.equal(runtime.devUrl, 'http://localhost:5173');
   assert.equal(runtime.window.rememberState, false);
-  assert.deepEqual(runtime.backend, { entry: 'mantis-server.cjs', port: 4312, auth: false });
-  assert.equal(existsSync(path.join(result.generated, 'backend', 'mantis-guard.cjs')), false);
+  assert.deepEqual(runtime.backend, { entry: 'caliris-server.cjs', port: 4312, auth: false });
+  assert.equal(existsSync(path.join(result.generated, 'backend', 'caliris-guard.cjs')), false);
 
   await fs.writeFile(
-    path.join(project, 'mantis.config.json'),
+    path.join(project, 'caliris.config.json'),
     JSON.stringify({ backend: { entry: 'server.js', port: 70000 } })
   );
   await assert.rejects(prepare(project), /between 1 and 65535/);
 
   await fs.writeFile(
-    path.join(project, 'mantis.config.json'),
+    path.join(project, 'caliris.config.json'),
     JSON.stringify({ window: { rememberState: 'yes' } })
   );
   await assert.rejects(prepare(project), /rememberState must be a boolean/);
 });
 
-test('mantis-guard.cjs enforces x-mantis-token on external requests while allowing token and self-fetch', async (t) => {
-  const guardPath = path.resolve(__dirname, '..', 'templates', 'electron', 'mantis-guard.cjs');
+test('caliris-guard.cjs enforces x-caliris-token on external requests while allowing token and self-fetch', async (t) => {
+  const guardPath = path.resolve(__dirname, '..', 'templates', 'electron', 'caliris-guard.cjs');
   const project = await fixture({
     'server.js': `
       const http = require('node:http');
@@ -353,7 +353,7 @@ test('mantis-guard.cjs enforces x-mantis-token on external requests while allowi
   const { spawn } = require('node:child_process');
   const token = 'test-secret-token';
   const child = spawn(process.execPath, ['-r', guardPath, path.join(project, 'server.js')], {
-    env: { ...process.env, MANTIS_AUTH_TOKEN: token },
+    env: { ...process.env, CALIRIS_AUTH_TOKEN: token },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => { if (!child.killed) child.kill('SIGKILL'); });
@@ -371,11 +371,11 @@ test('mantis-guard.cjs enforces x-mantis-token on external requests while allowi
   const unauth = await fetch(`http://127.0.0.1:${port}/ping`);
   assert.equal(unauth.status, 403);
 
-  const auth = await fetch(`http://127.0.0.1:${port}/ping`, { headers: { 'x-mantis-token': token } });
+  const auth = await fetch(`http://127.0.0.1:${port}/ping`, { headers: { 'x-caliris-token': token } });
   assert.equal(auth.status, 200);
   assert.deepEqual(await auth.json(), { ok: true });
 
-  const selfRes = await fetch(`http://127.0.0.1:${port}/self`, { headers: { 'x-mantis-token': token } });
+  const selfRes = await fetch(`http://127.0.0.1:${port}/self`, { headers: { 'x-caliris-token': token } });
   assert.equal(selfRes.status, 200);
   assert.deepEqual(await selfRes.json(), { selfStatus: 200, ping: { ok: true } });
 });
@@ -398,7 +398,7 @@ test('getAvailablePort returns preferred port when free and switches when occupi
 test('supports window chrome, splash, custom tray menu, and bundles electron-updater', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Modern</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'Modern App',
       window: {
         backgroundColor: '#101418',
@@ -423,7 +423,7 @@ test('supports window chrome, splash, custom tray menu, and bundles electron-upd
         ],
       },
       updater: {
-        github: 'loftytechlabs-dev/mantis',
+        github: 'loftytechlabs-dev/caliris',
         autoCheck: false,
         autoDownload: false,
         autoInstallOnAppQuit: true,
@@ -433,7 +433,7 @@ test('supports window chrome, splash, custom tray menu, and bundles electron-upd
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const result = await prepare(project);
-  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(result.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.window.backgroundColor, '#101418');
   assert.equal(runtime.window.titleBarStyle, 'hiddenInset');
   assert.deepEqual(runtime.window.titleBarOverlay, { color: '#101418', symbolColor: '#ffffff', height: 36 });
@@ -454,23 +454,23 @@ test('supports window chrome, splash, custom tray menu, and bundles electron-upd
   const yml = await fs.readFile(path.join(result.generated, 'app-update.yml'), 'utf8');
   assert.match(yml, /provider: github/);
   assert.match(yml, /owner: loftytechlabs-dev/);
-  assert.match(yml, /repo: mantis/);
+  assert.match(yml, /repo: caliris/);
   assert.match(yml, /updaterCacheDirName: modern-app-updater/);
 
   await fs.writeFile(
-    path.join(project, 'mantis.config.json'),
+    path.join(project, 'caliris.config.json'),
     JSON.stringify({ window: { titleBarStyle: 'bogus' } })
   );
   await assert.rejects(prepare(project), /titleBarStyle must be one of/);
 
   await fs.writeFile(
-    path.join(project, 'mantis.config.json'),
+    path.join(project, 'caliris.config.json'),
     JSON.stringify({ tray: { menu: [{ label: 'Bad', action: 'explode' }] } })
   );
   await assert.rejects(prepare(project), /action must be one of/);
 });
 
-test('init scaffolds mantis.config.json and TS types, and doctor validates project health', async (t) => {
+test('init scaffolds caliris.config.json and TS types, and doctor validates project health', async (t) => {
   const project = await fixture({
     'package.json': JSON.stringify({ name: 'ts-desktop', version: '1.2.3', devDependencies: { typescript: '^5.0.0' } }),
     'tsconfig.json': '{}',
@@ -484,7 +484,7 @@ test('init scaffolds mantis.config.json and TS types, and doctor validates proje
   assert.equal(existsSync(initRes.configPath), true);
   assert.equal(initRes.config.icon, 'assets/icon.svg');
   assert.equal(initRes.config.frontendDist, 'dist');
-  assert.equal(existsSync(path.join(project, 'src', 'mantis-env.d.ts')), true);
+  assert.equal(existsSync(path.join(project, 'src', 'caliris-env.d.ts')), true);
 
   await assert.rejects(init(project), /already exists/);
   await init(project, { force: true });
@@ -492,7 +492,7 @@ test('init scaffolds mantis.config.json and TS types, and doctor validates proje
   const goodReport = await doctor(project);
   assert.equal(goodReport.ok, true);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ icon: 'missing.svg' }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ icon: 'missing.svg' }));
   const badReport = await doctor(project);
   assert.equal(badReport.ok, false);
   assert.equal(badReport.checks.find((c) => c.name === 'icon')?.status, 'fail');
@@ -512,15 +512,15 @@ test('bundles ESM backends (top-level await + import.meta.url) and validates bui
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const prepared = await prepare(project);
-  assert.equal(existsSync(path.join(prepared.generated, 'backend', 'mantis-server.mjs')), true);
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
-  assert.equal(runtime.backend.entry, 'mantis-server.mjs');
+  assert.equal(existsSync(path.join(prepared.generated, 'backend', 'caliris-server.mjs')), true);
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
+  assert.equal(runtime.backend.entry, 'caliris-server.mjs');
 
   const electronBin = require('electron');
   const { stdout } = await execFileAsync(
     electronBin,
-    ['-r', path.join(prepared.generated, 'backend', 'mantis-guard.cjs'), path.join(prepared.generated, 'backend', 'mantis-server.mjs')],
-    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MANTIS_AUTH_TOKEN: 'tok' } }
+    ['-r', path.join(prepared.generated, 'backend', 'caliris-guard.cjs'), path.join(prepared.generated, 'backend', 'caliris-server.mjs')],
+    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', CALIRIS_AUTH_TOKEN: 'tok' } }
   );
   assert.match(stdout, /ESM_READY:from-cjs:true/);
 
@@ -544,7 +544,7 @@ test('validates locales/signing config and prunes unused Electron locales', asyn
   });
   const project = await fixture({
     'index.html': '<h1>Trimmed</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       locales: ['en', 'es'],
       signing: { identity: 'Developer ID Application: Test', hardenedRuntime: true },
     }),
@@ -574,14 +574,14 @@ test('validates locales/signing config and prunes unused Electron locales', asyn
   assert.deepEqual(prepared.locales, ['en', 'es']);
   assert.deepEqual(prepared.signing, { enabled: true, identity: 'Developer ID Application: Test', hardenedRuntime: true });
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ locales: [] }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ locales: [] }));
   await assert.rejects(prepare(project), /locales must be/);
 });
 
 test('validates permissions and allowPopups config', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Secure</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       allowedOrigins: ['https://auth.example.com'],
       allowPopups: true,
       permissions: ['geolocation', 'media', 'geolocation'],
@@ -590,14 +590,14 @@ test('validates permissions and allowPopups config', async (t) => {
   t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const prepared = await prepare(project);
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.allowPopups, true);
   assert.deepEqual(runtime.permissions, ['geolocation', 'media']);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ permissions: ['camera-hack'] }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ permissions: ['camera-hack'] }));
   await assert.rejects(prepare(project), /Unsupported permission/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ allowPopups: 'yes' }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ allowPopups: 'yes' }));
   await assert.rejects(prepare(project), /allowPopups must be a boolean/);
 });
 
@@ -620,13 +620,13 @@ test('mobile port forwarder serves static app with mobile shim, port fallback, a
   assert.notEqual(forwarder.port, busyPort);
   const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
   assert.match(html, /<h1>Phone Ready<\/h1>/);
-  assert.match(html, /\/__mantis\/mobile\.js/);
+  assert.match(html, /\/__caliris\/mobile\.js/);
 
-  const script = await fetch(`${forwarder.localUrl}/__mantis/mobile.js`).then((r) => r.text());
+  const script = await fetch(`${forwarder.localUrl}/__caliris/mobile.js`).then((r) => r.text());
   assert.match(script, /mobile-web/);
-  assert.match(script, /__mantis\/log/);
+  assert.match(script, /__caliris\/log/);
 
-  const logRes = await fetch(`${forwarder.localUrl}/__mantis/log`, {
+  const logRes = await fetch(`${forwarder.localUrl}/__caliris/log`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ level: 'log', args: ['hello from phone'] }),
@@ -681,7 +681,7 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
 
   const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
   assert.match(html, new RegExp(`Dev:127\\.0\\.0\\.1:${upstreamDev.address().port}`));
-  assert.match(html, /\/__mantis\/mobile\.js/);
+  assert.match(html, /\/__caliris\/mobile\.js/);
 
   const apiJson = await fetch(`${forwarder.localUrl}/api/ping`).then((r) => r.json());
   assert.deepEqual(apiJson, { api: true, url: '/api/ping' });
@@ -704,7 +704,7 @@ test('bundles custom electron.main/preload hooks and ejects standalone project',
     'index.html': '<h1>Custom Hooks</h1>',
     'electron/main.js': 'exports.register = ({ ipcMain }) => { ipcMain.handle("custom:echo", (_e, v) => v); };',
     'electron/preload.js': 'const { contextBridge, ipcRenderer } = require("electron"); contextBridge.exposeInMainWorld("customApi", { echo: (v) => ipcRenderer.invoke("custom:echo", v) });',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'Hooks App',
       electron: { main: 'electron/main.js', preload: 'electron/preload.js' },
     }),
@@ -713,7 +713,7 @@ test('bundles custom electron.main/preload hooks and ejects standalone project',
 
   const prepared = await prepare(project);
   assert.equal(existsSync(path.join(prepared.generated, 'user-main.cjs')), true);
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.hasUserMain, true);
   const preloadCode = await fs.readFile(path.join(prepared.generated, 'preload.js'), 'utf8');
   assert.match(preloadCode, /customApi/);
@@ -721,26 +721,26 @@ test('bundles custom electron.main/preload hooks and ejects standalone project',
 
   const ejectedDir = await eject(project);
   assert.equal(existsSync(path.join(ejectedDir, 'main.js')), true);
-  assert.equal(existsSync(path.join(ejectedDir, '.mantis-ejected')), true);
+  assert.equal(existsSync(path.join(ejectedDir, '.caliris-ejected')), true);
   const ejectedPkg = JSON.parse(await fs.readFile(path.join(ejectedDir, 'package.json'), 'utf8'));
   assert.equal(ejectedPkg.scripts.start, 'electron .');
   assert.ok(ejectedPkg.devDependencies.electron);
   await eject(project);
 
-  const nonMantisDir = path.join(project, 'keep-dir');
-  await fs.mkdir(nonMantisDir);
-  await assert.rejects(eject(project, { out: nonMantisDir }), /already exists/);
+  const nonCalirisDir = path.join(project, 'keep-dir');
+  await fs.mkdir(nonCalirisDir);
+  await assert.rejects(eject(project, { out: nonCalirisDir }), /already exists/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({ electron: { main: 'electron/missing.js' } }));
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({ electron: { main: 'electron/missing.js' } }));
   await assert.rejects(prepare(project), /does not exist/);
 });
 
-test('loads mantis.config.ts with defineConfig helper and validates backend.command sidecar', async (t) => {
+test('loads caliris.config.ts with defineConfig helper and validates backend.command sidecar', async (t) => {
   const project = await fixture({
     'public/index.html': '<h1>Sidecar App</h1>',
     'server.py': 'print("ok")',
-    'mantis.config.ts': `
-      import { defineConfig } from 'mantis-desktop';
+    'caliris.config.ts': `
+      import { defineConfig } from 'caliris';
       export default defineConfig({
         name: 'Typed Sidecar',
         version: '0.2.0',
@@ -758,51 +758,51 @@ test('loads mantis.config.ts with defineConfig helper and validates backend.comm
   assert.equal(prepared.backend.format, 'sidecar');
   assert.deepEqual(prepared.backend.command, ['python3', 'server.py', '--port', '$PORT']);
 
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
   assert.deepEqual(runtime.backend.command, ['python3', 'server.py', '--port', '$PORT']);
   assert.equal(existsSync(path.join(prepared.generated, 'backend', 'server.py')), true);
 
   const report = await doctor(project);
   assert.equal(report.ok, true);
-  assert.ok(report.checks.some((c) => c.name === 'config' && c.message.includes('mantis.config.ts')));
+  assert.ok(report.checks.some((c) => c.name === 'config' && c.message.includes('caliris.config.ts')));
 
   await fs.writeFile(
-    path.join(project, 'mantis.config.ts'),
+    path.join(project, 'caliris.config.ts'),
     `export default { backend: { entry: 'server.py', command: 'python3 server.py' } };`
   );
   await assert.rejects(prepare(project), /not both/);
 });
 
-test('scaffolds starter templates via mantis create', async (t) => {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-create-'));
+test('scaffolds starter templates via caliris create', async (t) => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-create-'));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
 
   const expressDir = path.join(base, 'notes-app');
   const res1 = await create(expressDir, { template: 'express-sqlite' });
   assert.equal(res1.template, 'express-sqlite');
   assert.equal(existsSync(path.join(expressDir, 'server.js')), true);
-  assert.equal(existsSync(path.join(expressDir, 'mantis.config.json')), true);
+  assert.equal(existsSync(path.join(expressDir, 'caliris.config.json')), true);
 
   const pyDir = path.join(base, 'py-app');
   const res2 = await create(pyDir, { template: 'python' });
   assert.equal(res2.template, 'python');
-  const pyCfg = JSON.parse(await fs.readFile(path.join(pyDir, 'mantis.config.json'), 'utf8'));
+  const pyCfg = JSON.parse(await fs.readFile(path.join(pyDir, 'caliris.config.json'), 'utf8'));
   assert.ok(Array.isArray(pyCfg.backend.command));
 
   const reactDir = path.join(base, 'vite-app');
   const res3 = await create(reactDir, { template: 'react-vite' });
   assert.equal(res3.template, 'react-vite');
-  assert.equal(existsSync(path.join(reactDir, 'mantis.config.ts')), true);
+  assert.equal(existsSync(path.join(reactDir, 'caliris.config.ts')), true);
 
   await assert.rejects(create(reactDir, { template: 'react-vite' }), /not empty/);
   await assert.rejects(create(path.join(base, 'bad'), { template: 'unknown-stack' }), /Unknown template/);
 });
 
-test('generates SHA-512 auto-update manifest and serves /__mantis dashboard', async (t) => {
+test('generates SHA-512 auto-update manifest and serves /__caliris dashboard', async (t) => {
   const crypto = require('node:crypto');
   const project = await fixture({
     'index.html': '<h1>Dashboard Test</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'DashApp',
       version: '1.2.3',
       updater: { github: 'acme/dashapp' },
@@ -826,17 +826,17 @@ test('generates SHA-512 auto-update manifest and serves /__mantis dashboard', as
   const forwarder = await startMobileForwarder(prepared, { port: 0 });
   t.after(() => forwarder.close());
 
-  const dashHtml = await fetch(`${forwarder.localUrl}/__mantis`).then((r) => r.text());
-  assert.match(dashHtml, /Mantis Dev Dashboard/);
+  const dashHtml = await fetch(`${forwarder.localUrl}/__caliris`).then((r) => r.text());
+  assert.match(dashHtml, /Caliris Dev Dashboard/);
   assert.match(dashHtml, /<svg /);
-  const reloadRes = await fetch(`${forwarder.localUrl}/__mantis/reload`, { method: 'POST' });
+  const reloadRes = await fetch(`${forwarder.localUrl}/__caliris/reload`, { method: 'POST' });
   assert.equal(reloadRes.status, 200);
 });
 
 test('validates fileAssociations and declarative application menu in runtime config', async (t) => {
   const project = await fixture({
     'index.html': '<h1>Menu & Associations</h1>',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'EditorApp',
       fileAssociations: [
         { ext: ['.MD', 'markdown'], name: 'Markdown Note', role: 'Editor' },
@@ -862,7 +862,7 @@ test('validates fileAssociations and declarative application menu in runtime con
   ]);
   assert.equal(prepared.menu.length, 2);
 
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
   assert.deepEqual(runtime.fileAssociations, [
     { ext: ['md', 'markdown'], name: 'Markdown Note', role: 'Editor' },
   ]);
@@ -871,26 +871,26 @@ test('validates fileAssociations and declarative application menu in runtime con
   const report = await doctor(project);
   assert.equal(report.ok, true);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({
     fileAssociations: [{ ext: 'bad ext!' }],
   }));
   await assert.rejects(prepare(project), /valid file extension/);
 
-  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({
+  await fs.writeFile(path.join(project, 'caliris.config.json'), JSON.stringify({
     menu: [{ label: 'Bad', action: 'unknownAction' }],
   }));
   await assert.rejects(prepare(project), /action must be one of/);
 });
 
-test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer entries, and serves /__mantis/api/db', async (t) => {
+test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer entries, and serves /__caliris/api/db', async (t) => {
   const { DatabaseSync } = require('node:sqlite');
   const project = await fixture({
     'index.html': '<h1>DB + Associations</h1>',
     'migrations/002_tags.sql': 'ALTER TABLE notes ADD COLUMN tag TEXT DEFAULT \'none\';',
     'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);',
-    'mantis.config.json': JSON.stringify({
+    'caliris.config.json': JSON.stringify({
       name: 'NotesDbApp',
-      identifier: 'app.mantis.notesdb',
+      identifier: 'app.caliris.notesdb',
       protocol: 'notesdb',
       fileAssociations: [
         { ext: ['md', 'mynote'], name: 'Notes Document', role: 'Editor' },
@@ -903,18 +903,18 @@ test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer ent
   const prepared = await prepare(project);
   assert.equal(prepared.db.name, 'notesdb');
   assert.deepEqual(prepared.db.migrations.map((m) => m.version), [1, 2]);
-  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
   assert.equal(runtime.db.migrations.length, 2);
 
   const nsis = buildNsisScript(prepared, 'C:\\app', 'NotesDbApp.exe', 'icon.ico', 'setup.exe');
   assert.match(nsis, /Software\\Classes\\\.md/);
-  assert.match(nsis, /Software\\Classes\\app\.mantis\.notesdb\.mynote/);
+  assert.match(nsis, /Software\\Classes\\app\.caliris\.notesdb\.mynote/);
 
   const linux = buildLinuxDesktopEntry(prepared, 'notesdbapp');
   assert.match(linux.desktop, /MimeType=x-scheme-handler\/notesdb;text\/markdown;application\/x-notesdbapp-mynote;/);
   assert.match(linux.mimeXml, /<glob pattern="\*\.mynote"\/>/);
 
-  const dbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-db-insp-'));
+  const dbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-db-insp-'));
   t.after(() => fs.rm(dbDir, { recursive: true, force: true }));
   const db = new DatabaseSync(path.join(dbDir, 'notesdb.db'));
   db.exec('PRAGMA user_version = 2; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES (\'hello db inspector\');');
@@ -923,7 +923,7 @@ test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer ent
   const forwarder = await startMobileForwarder(prepared, { port: 0, databasesDir: dbDir });
   t.after(() => forwarder.close());
 
-  const insp = await fetch(`${forwarder.localUrl}/__mantis/api/db?db=notesdb&table=notes`).then((r) => r.json());
+  const insp = await fetch(`${forwarder.localUrl}/__caliris/api/db?db=notesdb&table=notes`).then((r) => r.json());
   assert.deepEqual(insp.dbs, ['notesdb']);
   assert.deepEqual(insp.tables, ['notes']);
   assert.equal(insp.schemaVersion, 2);

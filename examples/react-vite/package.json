@@ -1,5 +1,5 @@
 {
-  "name": "mantis-react-example",
+  "name": "caliris-react-example",
   "version": "0.1.0",
   "type": "module",
   "scripts": { "build": "vite build" },

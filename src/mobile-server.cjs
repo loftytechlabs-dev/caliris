@@ -63,7 +63,7 @@ function getLanAddresses() {
 }
 
 function printQr(url, label) {
-  console.log(`\nMantis Mobile (${label}): ${url}`);
+  console.log(`\nCaliris Mobile (${label}): ${url}`);
   qrcode.generate(url, { small: true }, (qr) => {
     for (const line of qr.split('\n')) {
       if (line.trim()) console.log(`  ${line}`);
@@ -79,8 +79,8 @@ function buildMobileClientScript(appInfo, enableLiveReload) {
     arch: 'browser',
   });
   return `(() => {
-  if (window.__mantisMobileInit) return;
-  window.__mantisMobileInit = true;
+  if (window.__calirisMobileInit) return;
+  window.__calirisMobileInit = true;
 
   function sendLog(level, args) {
     try {
@@ -93,9 +93,9 @@ function buildMobileClientScript(appInfo, enableLiveReload) {
         }),
       });
       if (navigator.sendBeacon) {
-        navigator.sendBeacon('/__mantis/log', new Blob([payload], { type: 'application/json' }));
+        navigator.sendBeacon('/__caliris/log', new Blob([payload], { type: 'application/json' }));
       } else {
-        fetch('/__mantis/log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
+        fetch('/__caliris/log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
       }
     } catch {}
   }
@@ -115,14 +115,14 @@ function buildMobileClientScript(appInfo, enableLiveReload) {
   });
 
   ${enableLiveReload ? `try {
-    const es = new EventSource('/__mantis/events');
+    const es = new EventSource('/__caliris/events');
     es.onmessage = (ev) => {
       if (ev.data === 'reload') location.reload();
     };
   } catch {}` : ''}
 
-  if (!window.mantis) {
-    const STORE_KEY = '__mantis_mobile_store__';
+  if (!window.caliris) {
+    const STORE_KEY = '__caliris_mobile_store__';
     const readStore = () => {
       try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); } catch { return {}; }
     };
@@ -131,8 +131,8 @@ function buildMobileClientScript(appInfo, enableLiveReload) {
     };
     const noop = () => Promise.resolve();
     const unsub = () => () => {};
-    window.mantis = Object.freeze({
-      isMantis: true,
+    window.caliris = Object.freeze({
+      isCaliris: true,
       engine: 'mobile-web',
       app: Object.freeze({
         info: () => Promise.resolve(${safeInfo}),
@@ -220,8 +220,8 @@ function buildMobileClientScript(appInfo, enableLiveReload) {
 
 function injectScriptIntoHtml(htmlBuffer) {
   const html = htmlBuffer.toString('utf8');
-  const tag = '<script src="/__mantis/mobile.js"></script>';
-  if (html.includes('/__mantis/mobile.js')) return htmlBuffer;
+  const tag = '<script src="/__caliris/mobile.js"></script>';
+  if (html.includes('/__caliris/mobile.js')) return htmlBuffer;
   if (/<\/body>/i.test(html)) {
     return Buffer.from(html.replace(/<\/body>/i, `${tag}</body>`), 'utf8');
   }
@@ -305,7 +305,7 @@ function startTunnel(localPort) {
     };
 
     if (await commandExists('cloudflared')) {
-      console.log('Mantis Mobile: starting Cloudflare quick tunnel...');
+      console.log('Caliris Mobile: starting Cloudflare quick tunnel...');
       child = spawn('cloudflared', ['tunnel', '--url', `http://127.0.0.1:${localPort}`], {
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
@@ -320,7 +320,7 @@ function startTunnel(localPort) {
       child.stdout.on('data', onData);
       child.stderr.on('data', onData);
     } else if (await commandExists('ngrok')) {
-      console.log('Mantis Mobile: starting ngrok tunnel...');
+      console.log('Caliris Mobile: starting ngrok tunnel...');
       child = spawn('ngrok', ['http', String(localPort), '--log=stdout'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
@@ -335,8 +335,8 @@ function startTunnel(localPort) {
       child.stdout.on('data', onData);
       child.stderr.on('data', onData);
     } else {
-      console.warn('Mantis Mobile: --tunnel requested, but neither "cloudflared" nor "ngrok" is installed.');
-      console.warn('Mantis Mobile: install cloudflared (e.g. "brew install cloudflared") for off-LAN HTTPS tunnels.');
+      console.warn('Caliris Mobile: --tunnel requested, but neither "cloudflared" nor "ngrok" is installed.');
+      console.warn('Caliris Mobile: install cloudflared (e.g. "brew install cloudflared") for off-LAN HTTPS tunnels.');
       finish(null);
       return;
     }
@@ -389,7 +389,7 @@ function proxyHttpRequest(req, res, targetBaseUrl) {
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
-    res.end(`Mantis Mobile proxy error: ${err.message}`);
+    res.end(`Caliris Mobile proxy error: ${err.message}`);
   });
   req.pipe(proxyReq);
 }
@@ -542,24 +542,24 @@ async function startMobileForwarder(prepared, options = {}) {
 
   const resolveDatabasesDir = () => {
     if (options.databasesDir) return options.databasesDir;
-    const stateFile = path.join(prepared.generated, '.mantis-dev-state.json');
+    const stateFile = path.join(prepared.generated, '.caliris-dev-state.json');
     try {
       const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       if (parsed?.databasesDir) return parsed.databasesDir;
     } catch {}
     if (process.platform === 'darwin') {
-      return path.join(os.homedir(), 'Library', 'Application Support', prepared.name, 'mantis-databases');
+      return path.join(os.homedir(), 'Library', 'Application Support', prepared.name, 'caliris-databases');
     }
     if (process.platform === 'win32') {
       const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-      return path.join(appData, prepared.name, 'mantis-databases');
+      return path.join(appData, prepared.name, 'caliris-databases');
     }
     const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-    return path.join(configHome, prepared.name, 'mantis-databases');
+    return path.join(configHome, prepared.name, 'caliris-databases');
   };
 
   const inspectDatabases = (reqUrl) => {
-    const urlObj = new URL(reqUrl || '/__mantis/api/db', 'http://127.0.0.1');
+    const urlObj = new URL(reqUrl || '/__caliris/api/db', 'http://127.0.0.1');
     const requestedDb = urlObj.searchParams.get('db') || '';
     const requestedTable = urlObj.searchParams.get('table') || '';
     const dbDir = resolveDatabasesDir();
@@ -634,7 +634,7 @@ async function startMobileForwarder(prepared, options = {}) {
 
   const startStandaloneBackend = async () => {
     const backendDir = path.join(prepared.generated, 'backend');
-    const runtimeJson = JSON.parse(await fsp.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+    const runtimeJson = JSON.parse(await fsp.readFile(path.join(prepared.generated, 'caliris.runtime.json'), 'utf8'));
     const port = options.backendPort;
     backendOrigin = `http://127.0.0.1:${port}`;
     let child;
@@ -662,12 +662,12 @@ async function startMobileForwarder(prepared, options = {}) {
   if (options.manageBackend && prepared.backend) {
     await startStandaloneBackend();
     const backendDir = path.join(prepared.generated, 'backend');
-    const reloadMarker = path.join(backendDir, '.mantis-reload');
+    const reloadMarker = path.join(backendDir, '.caliris-reload');
     let lastToken = '';
     let timer = null;
     try {
       const watcher = fs.watch(backendDir, (_ev, filename) => {
-        if (filename && filename !== '.mantis-reload') return;
+        if (filename && filename !== '.caliris-reload') return;
         clearTimeout(timer);
         timer = setTimeout(async () => {
           try {
@@ -703,7 +703,7 @@ async function startMobileForwarder(prepared, options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (req.url?.startsWith('/__mantis/api/db')) {
+      if (req.url?.startsWith('/__caliris/api/db')) {
         if (!isLoopbackRequest(req)) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end('{"error":"DB inspector is restricted to localhost"}');
@@ -718,7 +718,7 @@ async function startMobileForwarder(prepared, options = {}) {
         res.end(body);
         return;
       }
-      if (req.url === '/__mantis' || req.url === '/__mantis/') {
+      if (req.url === '/__caliris' || req.url === '/__caliris/') {
         const lanUrlsNow = getLanAddresses().map((ip) => `http://${ip}:${boundPort}`);
         const qrTarget = tunnel?.url || lanUrlsNow[0] || `http://127.0.0.1:${boundPort}`;
         const qrSvg = buildQrSvg(qrTarget);
@@ -733,7 +733,7 @@ async function startMobileForwarder(prepared, options = {}) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Mantis Dev Dashboard - ${escapeHtml(prepared.name)}</title>
+  <title>Caliris Dev Dashboard - ${escapeHtml(prepared.name)}</title>
   <style>
     body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; padding: 1.5rem; }
     .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 1rem; }
@@ -757,7 +757,7 @@ async function startMobileForwarder(prepared, options = {}) {
   <div class="wrap">
     <div class="card top">
       <div>
-        <h1>Mantis Dev Dashboard &middot; ${escapeHtml(prepared.name)} v${escapeHtml(prepared.version)}</h1>
+        <h1>Caliris Dev Dashboard &middot; ${escapeHtml(prepared.name)} v${escapeHtml(prepared.version)}</h1>
         <ul>${urlsHtml}</ul>
         <button id="reload-btn">Trigger Phone Reload</button>
       </div>
@@ -765,7 +765,7 @@ async function startMobileForwarder(prepared, options = {}) {
     </div>
     <div class="card">
       <div class="row">
-        <h2 style="margin:0;font-size:1rem;margin-right:auto">SQLite Inspector (<code>window.mantis.db</code>)</h2>
+        <h2 style="margin:0;font-size:1rem;margin-right:auto">SQLite Inspector (<code>window.caliris.db</code>)</h2>
         <select id="db-select" aria-label="Database"></select>
         <select id="table-select" aria-label="Table"></select>
         <button id="db-refresh">Refresh DB</button>
@@ -788,12 +788,12 @@ async function startMobileForwarder(prepared, options = {}) {
       logsEl.scrollTop = logsEl.scrollHeight;
     }
     (${initialLogsJson}).forEach(appendLog);
-    const es = new EventSource('/__mantis/events');
+    const es = new EventSource('/__caliris/events');
     es.addEventListener('log', (ev) => {
       try { appendLog(JSON.parse(ev.data)); } catch {}
     });
     document.getElementById('reload-btn').addEventListener('click', () => {
-      fetch('/__mantis/reload', { method: 'POST' });
+      fetch('/__caliris/reload', { method: 'POST' });
     });
 
     const dbSelect = document.getElementById('db-select');
@@ -805,7 +805,7 @@ async function startMobileForwarder(prepared, options = {}) {
       if (db) params.set('db', db);
       if (table) params.set('table', table);
       try {
-        const res = await fetch('/__mantis/api/db?' + params.toString());
+        const res = await fetch('/__caliris/api/db?' + params.toString());
         if (!res.ok) {
           dbMeta.textContent = 'DB inspector is available on localhost only.';
           return;
@@ -869,13 +869,13 @@ async function startMobileForwarder(prepared, options = {}) {
         res.end(buf);
         return;
       }
-      if (req.url === '/__mantis/reload' && req.method === 'POST') {
+      if (req.url === '/__caliris/reload' && req.method === 'POST') {
         broadcastReload();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true}');
         return;
       }
-      if (req.url === '/__mantis/mobile.js') {
+      if (req.url === '/__caliris/mobile.js') {
         const buf = Buffer.from(clientScript, 'utf8');
         res.writeHead(200, {
           'Content-Type': 'text/javascript; charset=utf-8',
@@ -885,7 +885,7 @@ async function startMobileForwarder(prepared, options = {}) {
         res.end(buf);
         return;
       }
-      if (req.url === '/__mantis/events') {
+      if (req.url === '/__caliris/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -896,7 +896,7 @@ async function startMobileForwarder(prepared, options = {}) {
         req.on('close', () => sseClients.delete(res));
         return;
       }
-      if (req.url === '/__mantis/log' && req.method === 'POST') {
+      if (req.url === '/__caliris/log' && req.method === 'POST') {
         const chunks = [];
         let total = 0;
         req.on('data', (chunk) => {
@@ -951,21 +951,21 @@ async function startMobileForwarder(prepared, options = {}) {
   const preferredPort = options.port || 4173;
   boundPort = await bindServer(server, preferredPort);
   if (options.port && boundPort !== options.port) {
-    console.log(`Mantis Mobile: port ${options.port} is in use; using port ${boundPort}`);
+    console.log(`Caliris Mobile: port ${options.port} is in use; using port ${boundPort}`);
   }
 
   const lanIps = getLanAddresses();
   const lanUrls = lanIps.map((ip) => `http://${ip}:${boundPort}`);
-  console.log(`\nMantis Mobile forwarding active:`);
+  console.log(`\nCaliris Mobile forwarding active:`);
   console.log(`  Local:     http://127.0.0.1:${boundPort}`);
-  console.log(`  Dashboard: http://127.0.0.1:${boundPort}/__mantis`);
+  console.log(`  Dashboard: http://127.0.0.1:${boundPort}/__caliris`);
   for (const url of lanUrls) {
     console.log(`  Network: ${url}`);
   }
   if (lanUrls[0]) {
     printQr(lanUrls[0], 'LAN');
   } else {
-    console.log('Mantis Mobile: no external LAN IPv4 detected; use --tunnel for remote access.');
+    console.log('Caliris Mobile: no external LAN IPv4 detected; use --tunnel for remote access.');
   }
 
   if (options.tunnel) {

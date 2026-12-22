@@ -1,5 +1,5 @@
 {
-  "name": "mantis-express-example",
+  "name": "caliris-express-example",
   "version": "0.1.0",
   "main": "server.js",
   "dependencies": { "express": "^5.0.0" }

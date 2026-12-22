@@ -1,35 +1,35 @@
 export type Unsubscribe = () => void;
 
-export interface MantisAppInfo {
+export interface CalirisAppInfo {
   name: string;
   version: string;
   platform: NodeJS.Platform;
   arch: string;
 }
 
-export interface MantisOpenDialogOptions {
+export interface CalirisOpenDialogOptions {
   title?: string;
   properties?: Array<'openFile' | 'openDirectory' | 'multiSelections' | 'showHiddenFiles'>;
   filters?: Array<{ name: string; extensions: string[] }>;
 }
 
-export interface MantisOpenDialogResult {
+export interface CalirisOpenDialogResult {
   canceled: boolean;
   filePaths: string[];
 }
 
-export interface MantisSaveDialogOptions {
+export interface CalirisSaveDialogOptions {
   title?: string;
   defaultPath?: string;
   filters?: Array<{ name: string; extensions: string[] }>;
 }
 
-export interface MantisSaveDialogResult {
+export interface CalirisSaveDialogResult {
   canceled: boolean;
   filePath?: string;
 }
 
-export interface MantisMessageBoxOptions {
+export interface CalirisMessageBoxOptions {
   type?: 'none' | 'info' | 'error' | 'question' | 'warning';
   title?: string;
   message: string;
@@ -37,12 +37,12 @@ export interface MantisMessageBoxOptions {
   buttons?: string[];
 }
 
-export interface MantisMessageBoxResult {
+export interface CalirisMessageBoxResult {
   response: number;
   checkboxChecked: boolean;
 }
 
-export interface MantisNotificationOptions {
+export interface CalirisNotificationOptions {
   id?: string;
   title?: string;
   body?: string;
@@ -50,18 +50,18 @@ export interface MantisNotificationOptions {
   silent?: boolean;
 }
 
-export interface MantisNotificationResult {
+export interface CalirisNotificationResult {
   shown: boolean;
   id: string | null;
 }
 
-export interface MantisFsEntry {
+export interface CalirisFsEntry {
   name: string;
   isDirectory: boolean;
   size: number;
 }
 
-export interface MantisUpdateInfo {
+export interface CalirisUpdateInfo {
   configured: boolean;
   available: boolean;
   inAppSupported?: boolean;
@@ -71,14 +71,14 @@ export interface MantisUpdateInfo {
   notes?: string;
 }
 
-export interface MantisUpdateProgress {
+export interface CalirisUpdateProgress {
   percent: number;
   bytesPerSecond: number;
   transferred: number;
   total: number;
 }
 
-export interface MantisWindowOpenOptions {
+export interface CalirisWindowOpenOptions {
   id?: string;
   path?: string;
   url?: string;
@@ -94,41 +94,41 @@ export interface MantisWindowOpenOptions {
   backgroundColor?: string;
 }
 
-export interface MantisWindowSummary {
+export interface CalirisWindowSummary {
   id: string;
   title: string;
   focused: boolean;
 }
 
-export interface MantisDbRunResult {
+export interface CalirisDbRunResult {
   changes: number;
   lastInsertRowid: number | string;
 }
 
-export interface MantisDbStatement {
+export interface CalirisDbStatement {
   sql: string;
   params?: unknown[] | Record<string, unknown>;
 }
 
-export interface MantisDbMigration {
+export interface CalirisDbMigration {
   version: number;
   sql: string;
   name?: string;
 }
 
-export interface MantisDbMigrateResult {
+export interface CalirisDbMigrateResult {
   previousVersion: number;
   currentVersion: number;
   applied: number[];
 }
 
-export interface MantisFileAssociation {
+export interface CalirisFileAssociation {
   ext: string | string[];
   name?: string;
   role?: 'Editor' | 'Viewer' | 'Shell' | 'None';
 }
 
-export interface MantisMenuItem {
+export interface CalirisMenuItem {
   id?: string;
   label?: string;
   type?: 'normal' | 'separator' | 'checkbox' | 'radio' | 'submenu';
@@ -137,20 +137,20 @@ export interface MantisMenuItem {
   enabled?: boolean;
   checked?: boolean;
   action?: 'quit' | 'reload' | 'devtools' | 'toggleFullscreen' | 'minimize' | 'close' | 'event';
-  submenu?: MantisMenuItem[];
+  submenu?: CalirisMenuItem[];
 }
 
-export interface MantisThemeState {
+export interface CalirisThemeState {
   shouldUseDarkColors: boolean;
   themeSource: 'system' | 'light' | 'dark';
 }
 
-export interface MantisShortcutEvent {
+export interface CalirisShortcutEvent {
   accelerator: string;
   id: string;
 }
 
-export interface MantisTrayMenuItem {
+export interface CalirisTrayMenuItem {
   type?: 'normal' | 'separator' | 'checkbox' | 'radio' | 'submenu';
   label?: string;
   action?: 'toggle' | 'show' | 'hide' | 'quit' | 'event';
@@ -158,10 +158,10 @@ export interface MantisTrayMenuItem {
   accelerator?: string;
   enabled?: boolean;
   checked?: boolean;
-  submenu?: MantisTrayMenuItem[];
+  submenu?: CalirisTrayMenuItem[];
 }
 
-export interface MantisConfig {
+export interface CalirisConfig {
   $schema?: string;
   name?: string;
   version?: string;
@@ -173,8 +173,8 @@ export interface MantisConfig {
   devUrl?: string;
   singleInstance?: boolean;
   protocol?: string;
-  fileAssociations?: MantisFileAssociation[];
-  menu?: MantisMenuItem[];
+  fileAssociations?: CalirisFileAssociation[];
+  menu?: CalirisMenuItem[];
   db?: {
     name?: string;
     migrationsDir?: string;
@@ -192,7 +192,7 @@ export interface MantisConfig {
     icon?: string;
     tooltip?: string;
     hideOnClose?: boolean;
-    menu?: MantisTrayMenuItem[];
+    menu?: CalirisTrayMenuItem[];
   };
   updater?: {
     github?: string;
@@ -246,13 +246,13 @@ export interface MantisConfig {
   };
 }
 
-export declare function defineConfig(config: MantisConfig): MantisConfig;
+export declare function defineConfig(config: CalirisConfig): CalirisConfig;
 
-export interface MantisBridge {
-  readonly isMantis: true;
+export interface CalirisBridge {
+  readonly isCaliris: true;
   readonly engine: 'chromium';
   readonly app: {
-    info(): Promise<MantisAppInfo>;
+    info(): Promise<CalirisAppInfo>;
     getLaunchUrl(): Promise<string | null>;
     onOpenUrl(callback: (url: string) => void): Unsubscribe;
     getLaunchFile(): Promise<string | null>;
@@ -280,17 +280,17 @@ export interface MantisBridge {
     startDragging(): Promise<void>;
   };
   readonly windows: {
-    open(options?: MantisWindowOpenOptions): Promise<{ id: string; title: string }>;
-    list(): Promise<MantisWindowSummary[]>;
+    open(options?: CalirisWindowOpenOptions): Promise<{ id: string; title: string }>;
+    list(): Promise<CalirisWindowSummary[]>;
     focus(id: string): Promise<boolean>;
     close(id: string): Promise<boolean>;
     send(targetId: string, channel: string, payload?: unknown): Promise<boolean>;
     onMessage(callback: (msg: { fromId: string; channel: string; payload: unknown }) => void): Unsubscribe;
   };
   readonly dialog: {
-    openFile(options?: MantisOpenDialogOptions): Promise<MantisOpenDialogResult>;
-    saveFile(options?: MantisSaveDialogOptions): Promise<MantisSaveDialogResult>;
-    message(options: MantisMessageBoxOptions): Promise<MantisMessageBoxResult>;
+    openFile(options?: CalirisOpenDialogOptions): Promise<CalirisOpenDialogResult>;
+    saveFile(options?: CalirisSaveDialogOptions): Promise<CalirisSaveDialogResult>;
+    message(options: CalirisMessageBoxOptions): Promise<CalirisMessageBoxResult>;
   };
   readonly clipboard: {
     readText(): Promise<string>;
@@ -318,20 +318,20 @@ export interface MantisBridge {
   readonly db: {
     query<T = Record<string, unknown>>(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<T[]>;
     get<T = Record<string, unknown>>(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<T | null>;
-    run(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<MantisDbRunResult>;
+    run(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<CalirisDbRunResult>;
     exec(sql: string, dbName?: string): Promise<boolean>;
-    transaction(statements: MantisDbStatement[], dbName?: string): Promise<MantisDbRunResult[]>;
+    transaction(statements: CalirisDbStatement[], dbName?: string): Promise<CalirisDbRunResult[]>;
     tables(dbName?: string): Promise<string[]>;
-    migrate(migrations: MantisDbMigration[], dbName?: string): Promise<MantisDbMigrateResult>;
+    migrate(migrations: CalirisDbMigration[], dbName?: string): Promise<CalirisDbMigrateResult>;
   };
   readonly menu: {
-    set(items: MantisMenuItem[]): Promise<boolean>;
+    set(items: CalirisMenuItem[]): Promise<boolean>;
     onClick(callback: (payload: { id: string; label: string; checked?: boolean }) => void): Unsubscribe;
   };
   readonly theme: {
-    get(): Promise<MantisThemeState>;
-    setSource(source: 'system' | 'light' | 'dark'): Promise<MantisThemeState>;
-    onChange(callback: (state: MantisThemeState) => void): Unsubscribe;
+    get(): Promise<CalirisThemeState>;
+    setSource(source: 'system' | 'light' | 'dark'): Promise<CalirisThemeState>;
+    onChange(callback: (state: CalirisThemeState) => void): Unsubscribe;
   };
   readonly power: {
     preventDisplaySleep(enabled: boolean): Promise<boolean>;
@@ -345,11 +345,11 @@ export interface MantisBridge {
     unregister(accelerator: string): Promise<boolean>;
     unregisterAll(): Promise<boolean>;
     isRegistered(accelerator: string): Promise<boolean>;
-    onTrigger(callback: (event: MantisShortcutEvent) => void): Unsubscribe;
+    onTrigger(callback: (event: CalirisShortcutEvent) => void): Unsubscribe;
   };
   readonly notifications: {
     isSupported(): Promise<boolean>;
-    show(options: MantisNotificationOptions): Promise<MantisNotificationResult>;
+    show(options: CalirisNotificationOptions): Promise<CalirisNotificationResult>;
     onClick(callback: (payload: { id: string }) => void): Unsubscribe;
   };
   readonly fs: {
@@ -360,22 +360,22 @@ export interface MantisBridge {
     readBytes(filePath: string): Promise<Uint8Array>;
     writeBytes(filePath: string, data: Uint8Array | ArrayBuffer | number[]): Promise<boolean>;
     remove(filePath: string): Promise<boolean>;
-    list(dirPath?: string): Promise<MantisFsEntry[]>;
+    list(dirPath?: string): Promise<CalirisFsEntry[]>;
   };
   readonly tray: {
     setTooltip(tooltip: string): Promise<boolean>;
-    setMenu(items: MantisTrayMenuItem[]): Promise<boolean>;
+    setMenu(items: CalirisTrayMenuItem[]): Promise<boolean>;
     onClick(callback: (payload: Record<string, never>) => void): Unsubscribe;
     onMenuClick(callback: (payload: { id: string; label: string }) => void): Unsubscribe;
   };
   readonly updater: {
-    check(): Promise<MantisUpdateInfo>;
+    check(): Promise<CalirisUpdateInfo>;
     download(): Promise<boolean>;
     install(): Promise<boolean>;
     openDownload(): Promise<boolean>;
-    onAvailable(callback: (info: MantisUpdateInfo) => void): Unsubscribe;
-    onNotAvailable(callback: (info: MantisUpdateInfo) => void): Unsubscribe;
-    onProgress(callback: (progress: MantisUpdateProgress) => void): Unsubscribe;
+    onAvailable(callback: (info: CalirisUpdateInfo) => void): Unsubscribe;
+    onNotAvailable(callback: (info: CalirisUpdateInfo) => void): Unsubscribe;
+    onProgress(callback: (progress: CalirisUpdateProgress) => void): Unsubscribe;
     onDownloaded(callback: (info: { version: string; notes: string }) => void): Unsubscribe;
     onError(callback: (err: { message: string }) => void): Unsubscribe;
   };
@@ -383,7 +383,7 @@ export interface MantisBridge {
 
 declare global {
   interface Window {
-    mantis?: MantisBridge;
+    caliris?: CalirisBridge;
   }
 }
 

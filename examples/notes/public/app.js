@@ -121,10 +121,10 @@ function updateStats() {
 }
 
 function updateNativeTitle(title) {
-  const full = title ? `${title} — Mantis Notes` : 'Mantis Notes';
+  const full = title ? `${title} — Caliris Notes` : 'Caliris Notes';
   document.title = full;
-  if (window.mantis?.window?.setTitle) {
-    window.mantis.window.setTitle(full).catch(() => {});
+  if (window.caliris?.window?.setTitle) {
+    window.caliris.window.setTitle(full).catch(() => {});
   }
 }
 
@@ -221,21 +221,21 @@ async function deleteCurrent() {
 }
 
 function wireDesktopBridge() {
-  if (!window.mantis) return;
-  window.mantis.app.info().then((info) => {
+  if (!window.caliris) return;
+  window.caliris.app.info().then((info) => {
     el.runtime.textContent = `${info.name} v${info.version} · ${info.platform}/${info.arch}`;
   }).catch(() => {});
 
-  el.btnMin.onclick = () => window.mantis.window.minimize();
-  el.btnMax.onclick = () => window.mantis.window.toggleMaximize();
+  el.btnMin.onclick = () => window.caliris.window.minimize();
+  el.btnMax.onclick = () => window.caliris.window.toggleMaximize();
   el.btnFull.onclick = () => {
     state.fullscreen = !state.fullscreen;
-    window.mantis.window.setFullscreen(state.fullscreen);
+    window.caliris.window.setFullscreen(state.fullscreen);
   };
-  el.btnClose.onclick = () => window.mantis.window.close();
+  el.btnClose.onclick = () => window.caliris.window.close();
   el.dragRegion.addEventListener('mousedown', (event) => {
     if (event.target.closest('button')) return;
-    window.mantis.window.startDragging();
+    window.caliris.window.startDragging();
   });
 }
 

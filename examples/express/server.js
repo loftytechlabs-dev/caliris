@@ -2,7 +2,7 @@ const express = require('express');
 const app = express();
 
 app.get('/', (_request, response) => {
-  response.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>Mantis Express example</title></head><body style="font:16px system-ui;padding:3rem"><h1>Hello from Express</h1><p>This page is served by a bundled Node backend.</p><button id="ping">Test API</button><p id="result"></p><script>document.querySelector('#ping').onclick=async()=>{const result=await fetch('/api/ping').then(r=>r.json());document.querySelector('#result').textContent=result.message}</script></body></html>`);
+  response.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>Caliris Express example</title></head><body style="font:16px system-ui;padding:3rem"><h1>Hello from Express</h1><p>This page is served by a bundled Node backend.</p><button id="ping">Test API</button><p id="result"></p><script>document.querySelector('#ping').onclick=async()=>{const result=await fetch('/api/ping').then(r=>r.json());document.querySelector('#result').textContent=result.message}</script></body></html>`);
 });
 app.get('/api/ping', (_request, response) => response.json({ message: 'The bundled server works.' }));
 

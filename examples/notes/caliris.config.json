@@ -1,9 +1,9 @@
 {
-  "name": "Mantis Notes",
+  "name": "Caliris Notes",
   "version": "0.1.0",
-  "identifier": "app.mantis.notes",
+  "identifier": "app.caliris.notes",
   "window": {
-    "title": "Mantis Notes",
+    "title": "Caliris Notes",
     "width": 1080,
     "height": 720,
     "minWidth": 680,

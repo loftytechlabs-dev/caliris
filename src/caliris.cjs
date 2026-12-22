@@ -35,12 +35,12 @@ function defineConfig(config) {
 }
 
 const CONFIG_CANDIDATES = [
-  'mantis.config.json',
-  'mantis.config.ts',
-  'mantis.config.mts',
-  'mantis.config.mjs',
-  'mantis.config.cjs',
-  'mantis.config.js',
+  'caliris.config.json',
+  'caliris.config.ts',
+  'caliris.config.mts',
+  'caliris.config.mjs',
+  'caliris.config.cjs',
+  'caliris.config.js',
 ];
 
 async function loadProjectConfig(project) {
@@ -64,13 +64,13 @@ async function loadProjectConfig(project) {
       logLevel: 'silent',
       plugins: [
         {
-          name: 'mantis-desktop-config-virtual',
+          name: 'caliris-config-virtual',
           setup(buildApi) {
-            buildApi.onResolve({ filter: /^mantis-desktop$/ }, () => ({
-              path: 'mantis-desktop',
-              namespace: 'mantis-virtual',
+            buildApi.onResolve({ filter: /^caliris$/ }, () => ({
+              path: 'caliris',
+              namespace: 'caliris-virtual',
             }));
-            buildApi.onLoad({ filter: /.*/, namespace: 'mantis-virtual' }, () => ({
+            buildApi.onLoad({ filter: /.*/, namespace: 'caliris-virtual' }, () => ({
               contents: 'module.exports = { defineConfig: function defineConfig(c) { return c; } };',
               loader: 'js',
             }));
@@ -146,12 +146,12 @@ async function findFrontend(project, config) {
       return { directory, root: candidate === '.' };
     }
   }
-  throw new Error('No index.html found. Set frontendDist in mantis.config.json for a custom build folder.');
+  throw new Error('No index.html found. Set frontendDist in caliris.config.json for a custom build folder.');
 }
 
 function safeName(value) {
   const name = String(value).replace(/^@[^/]+\//, '').replace(/[^a-zA-Z0-9 -]/g, ' ').trim();
-  return name || 'Mantis App';
+  return name || 'Caliris App';
 }
 
 function slug(value) {
@@ -212,7 +212,7 @@ async function ensureProjectDependencies(project, pkg, manager) {
     : manager === 'pnpm'
       ? ['install', ...(await exists(path.join(project, 'pnpm-lock.yaml')) ? ['--frozen-lockfile'] : [])]
       : ['install'];
-  console.log(`Mantis: installing project dependencies with ${manager}`);
+  console.log(`Caliris: installing project dependencies with ${manager}`);
   await run(manager, args, project);
 }
 
@@ -751,7 +751,7 @@ function validateSigningConfig(raw) {
 }
 
 async function copyDirectoryFiltered(source, destination, rootFilter) {
-  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage']);
+  const blocked = new Set(['node_modules', '.git', '.caliris', 'caliris-dist', 'coverage']);
   const options = {
     recursive: true,
     filter: async (file) => {
@@ -801,7 +801,7 @@ async function findNativeAddonPackages(nodeModulesDir) {
 }
 
 async function copyFullBackend(project, destination, backend) {
-  const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage', '__pycache__']);
+  const blocked = new Set(['node_modules', '.git', '.caliris', 'caliris-dist', 'coverage', '__pycache__']);
   await fs.mkdir(destination, { recursive: true });
   for (const entry of await fs.readdir(project)) {
     if (entry.startsWith('.') || blocked.has(entry)) continue;
@@ -840,7 +840,7 @@ function backendEsbuildOptions(project, backend, format, outfile, nativePkgs, pl
     ...(format === 'esm'
       ? {
           banner: {
-            js: 'import { createRequire as __mantisCreateRequire } from "node:module"; const require = __mantisCreateRequire(import.meta.url);',
+            js: 'import { createRequire as __calirisCreateRequire } from "node:module"; const require = __calirisCreateRequire(import.meta.url);',
           },
         }
       : {}),
@@ -860,7 +860,7 @@ async function prepareBackend(project, destination, backend) {
 
   const copyGuardIfNeeded = async () => {
     if (backend.auth !== false) {
-      await fs.copyFile(path.join(templateDir, 'mantis-guard.cjs'), path.join(destination, 'mantis-guard.cjs'));
+      await fs.copyFile(path.join(templateDir, 'caliris-guard.cjs'), path.join(destination, 'caliris-guard.cjs'));
     }
   };
 
@@ -871,7 +871,7 @@ async function prepareBackend(project, destination, backend) {
   }
 
   let usedFormat = backend.format === 'esm' ? 'esm' : 'cjs';
-  let outFileName = usedFormat === 'esm' ? 'mantis-server.mjs' : 'mantis-server.cjs';
+  let outFileName = usedFormat === 'esm' ? 'caliris-server.mjs' : 'caliris-server.cjs';
   let outBundle = path.join(destination, outFileName);
   try {
     await esbuild.build(backendEsbuildOptions(project, backend, usedFormat, outBundle, nativePkgs));
@@ -879,19 +879,19 @@ async function prepareBackend(project, destination, backend) {
     if (usedFormat === 'cjs' && !backend.explicitFormat) {
       try {
         usedFormat = 'esm';
-        outFileName = 'mantis-server.mjs';
+        outFileName = 'caliris-server.mjs';
         outBundle = path.join(destination, outFileName);
         await esbuild.build(backendEsbuildOptions(project, backend, 'esm', outBundle, nativePkgs));
       } catch (esmErr) {
-        await fs.rm(path.join(destination, 'mantis-server.cjs'), { force: true });
+        await fs.rm(path.join(destination, 'caliris-server.cjs'), { force: true });
         await fs.rm(outBundle, { force: true });
-        console.warn(`Mantis: esbuild backend bundling failed (${esmErr.message}); copying backend files directly`);
+        console.warn(`Caliris: esbuild backend bundling failed (${esmErr.message}); copying backend files directly`);
         const entry = await copyFullBackend(project, destination, backend);
         await copyGuardIfNeeded();
         return entry;
       }
     } else {
-      console.warn(`Mantis: esbuild backend bundling failed (${err.message}); copying backend files directly`);
+      console.warn(`Caliris: esbuild backend bundling failed (${err.message}); copying backend files directly`);
       const entry = await copyFullBackend(project, destination, backend);
       await copyGuardIfNeeded();
       return entry;
@@ -956,7 +956,7 @@ async function writeIcons(project, generated, iconPathConfig, trayIconConfig) {
 }
 
 async function writeGenerated(project, name, version, identifier, frontend, backend, options = {}) {
-  const generated = path.join(project, '.mantis', 'generated');
+  const generated = path.join(project, '.caliris', 'generated');
   await fs.rm(generated, { recursive: true, force: true });
   await fs.mkdir(generated, { recursive: true });
 
@@ -975,7 +975,7 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     const label = backend.command
       ? `sidecar (${Array.isArray(backend.command) ? backend.command.join(' ') : backend.command})`
       : `Node server from ${backend.entry}`;
-    console.log(`Mantis: preparing ${label}`);
+    console.log(`Caliris: preparing ${label}`);
     bundledEntry = await prepareBackend(project, path.join(generated, 'backend'), backend);
   }
 
@@ -1041,7 +1041,7 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     fs.copyFile(path.join(templateDir, 'main.js'), path.join(generated, 'main.js')),
     preloadTask,
     fs.writeFile(path.join(generated, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n'),
-    fs.writeFile(path.join(generated, 'mantis.runtime.json'), JSON.stringify(runtimeConfig, null, 2) + '\n'),
+    fs.writeFile(path.join(generated, 'caliris.runtime.json'), JSON.stringify(runtimeConfig, null, 2) + '\n'),
     writeIcons(project, generated, options.icon, options.tray?.icon),
   ];
 
@@ -1098,7 +1098,7 @@ async function prepare(projectInput, prepareOptions = {}) {
   const version = config.version || pkg.version || '0.1.0';
   if (!/^\d+\.\d+\.\d+/.test(version)) throw new Error('App version must start with major.minor.patch');
   const appSegment = slug(name).replace(/-/g, '').replace(/^[^a-zA-Z]+/, '') || 'app';
-  const identifier = config.identifier || `app.mantis.${appSegment}`;
+  const identifier = config.identifier || `app.caliris.${appSegment}`;
   if (!/^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z0-9-]+)+$/.test(identifier)) throw new Error('Invalid app identifier');
   const windowConfig = validateWindowConfig(config.window, name);
   const splash = validateSplashConfig(config.splash);
@@ -1164,10 +1164,10 @@ async function prepare(projectInput, prepareOptions = {}) {
       if (!Array.isArray(config.buildCommand) || !config.buildCommand.length || !config.buildCommand.every(x => typeof x === 'string')) {
         throw new Error('buildCommand must be an array, for example ["npm", "run", "build"]');
       }
-      console.log(`Mantis: building frontend with ${config.buildCommand.join(' ')}`);
+      console.log(`Caliris: building frontend with ${config.buildCommand.join(' ')}`);
       await run(config.buildCommand[0], config.buildCommand.slice(1), project);
     } else if (pkg.scripts?.build) {
-      console.log(`Mantis: building project with ${manager} run build`);
+      console.log(`Caliris: building project with ${manager} run build`);
       await run(manager, ['run', 'build'], project);
     }
   }
@@ -1176,7 +1176,7 @@ async function prepare(projectInput, prepareOptions = {}) {
     ? null
     : await detectBackend(project, config, pkg);
   const frontend = backend || skipProdBuild ? null : await findFrontend(project, config);
-  if (frontend) console.log(`Mantis: using web files from ${frontend.directory}`);
+  if (frontend) console.log(`Caliris: using web files from ${frontend.directory}`);
 
   const generated = await writeGenerated(project, name, version, identifier, frontend, backend, {
     window: windowConfig,
@@ -1196,7 +1196,7 @@ async function prepare(projectInput, prepareOptions = {}) {
     devUrl: prepareOptions.mode === 'dev' ? devUrl : undefined,
     devMode: prepareOptions.mode === 'dev',
   });
-  console.log(`Mantis: prepared desktop app at ${generated}`);
+  console.log(`Caliris: prepared desktop app at ${generated}`);
   return {
     generated,
     project,
@@ -1236,42 +1236,42 @@ async function waitForUrl(url, timeoutMs = 30000) {
 async function setup() {
   const electronBin = getElectronBinary();
   if (!(await exists(electronBin))) {
-    throw new Error(`Prebuilt Chromium runtime missing at ${electronBin}. Reinstall mantis-desktop without --ignore-scripts.`);
+    throw new Error(`Prebuilt Chromium runtime missing at ${electronBin}. Reinstall caliris without --ignore-scripts.`);
   }
-  console.log(`Mantis: prebuilt Chromium runtime ready (${electronBin})`);
+  console.log(`Caliris: prebuilt Chromium runtime ready (${electronBin})`);
 }
 
 async function startBackendDevWatch(prepared) {
   if (!prepared.backend || prepared.backend.watch === false) return () => {};
   const backendDir = path.join(prepared.generated, 'backend');
-  const reloadMarker = path.join(backendDir, '.mantis-reload');
+  const reloadMarker = path.join(backendDir, '.caliris-reload');
   const writeReload = async (type) => {
     await fs.writeFile(reloadMarker, JSON.stringify({ type, ts: Date.now() })).catch(() => {});
   };
   const watchers = [];
   let esbuildCtx = null;
 
-  const hasEsmBundle = await exists(path.join(backendDir, 'mantis-server.mjs'));
-  const hasCjsBundle = await exists(path.join(backendDir, 'mantis-server.cjs'));
+  const hasEsmBundle = await exists(path.join(backendDir, 'caliris-server.mjs'));
+  const hasCjsBundle = await exists(path.join(backendDir, 'caliris-server.cjs'));
   if (prepared.backend.bundle && (hasEsmBundle || hasCjsBundle)) {
     const nativePkgs = await findNativeAddonPackages(path.join(prepared.project, 'node_modules'));
     const format = hasEsmBundle ? 'esm' : 'cjs';
-    const outfile = path.join(backendDir, hasEsmBundle ? 'mantis-server.mjs' : 'mantis-server.cjs');
+    const outfile = path.join(backendDir, hasEsmBundle ? 'caliris-server.mjs' : 'caliris-server.cjs');
     let buildCount = 0;
     try {
       esbuildCtx = await esbuild.context(
         backendEsbuildOptions(prepared.project, prepared.backend, format, outfile, nativePkgs, [
           {
-            name: 'mantis-dev-reload',
+            name: 'caliris-dev-reload',
             setup(buildApi) {
               buildApi.onEnd((result) => {
                 buildCount += 1;
                 if (buildCount === 1) return;
                 if (result.errors.length) {
-                  console.error('Mantis: backend rebuild error:', result.errors[0].text);
+                  console.error('Caliris: backend rebuild error:', result.errors[0].text);
                   return;
                 }
-                console.log('Mantis: backend updated, restarting server');
+                console.log('Caliris: backend updated, restarting server');
                 writeReload('server');
               });
             },
@@ -1303,7 +1303,7 @@ async function startBackendDevWatch(prepared) {
   }
 
   if (!esbuildCtx) {
-    const blocked = new Set(['node_modules', '.git', '.mantis', 'mantis-dist', 'coverage', '__pycache__']);
+    const blocked = new Set(['node_modules', '.git', '.caliris', 'caliris-dist', 'coverage', '__pycache__']);
     let timer = null;
     try {
       const watcher = fsWatch(prepared.project, { recursive: true }, (_event, filename) => {
@@ -1315,7 +1315,7 @@ async function startBackendDevWatch(prepared) {
         timer = setTimeout(async () => {
           try {
             await prepareBackend(prepared.project, backendDir, prepared.backend);
-            console.log('Mantis: backend files updated, restarting server');
+            console.log('Caliris: backend files updated, restarting server');
             await writeReload('server');
           } catch {}
         }, 150);
@@ -1360,19 +1360,19 @@ async function dev(projectInput, options = {}) {
   if (prepared.backend && (prepared.backend.port || options.mobile)) {
     backendPort = await getAvailablePort(prepared.backend.port || 0);
     if (prepared.backend.port && backendPort !== prepared.backend.port) {
-      console.log(`Mantis: port ${prepared.backend.port} is in use; using port ${backendPort}`);
+      console.log(`Caliris: port ${prepared.backend.port} is in use; using port ${backendPort}`);
     }
   }
   const backendEnv = backendPort
     ? {
-        MANTIS_BACKEND_PORT: String(backendPort),
-        MANTIS_BACKEND_URL: `http://127.0.0.1:${backendPort}`,
+        CALIRIS_BACKEND_PORT: String(backendPort),
+        CALIRIS_BACKEND_URL: `http://127.0.0.1:${backendPort}`,
       }
     : {};
   if (prepared.devCommand) {
     const [cmd, ...args] = prepared.devCommand;
     const target = resolveSpawn(cmd, args);
-    console.log(`Mantis: starting dev server (${prepared.devCommand.join(' ')})`);
+    console.log(`Caliris: starting dev server (${prepared.devCommand.join(' ')})`);
     devServer = spawn(target.bin, target.args, {
       cwd: prepared.project,
       env: { ...process.env, ...backendEnv },
@@ -1394,7 +1394,7 @@ async function dev(projectInput, options = {}) {
       });
     }
     if (options.noDesktop) {
-      console.log('Mantis Mobile: press Ctrl+C to stop forwarding.');
+      console.log('Caliris Mobile: press Ctrl+C to stop forwarding.');
       await new Promise((resolve) => {
         const stop = () => {
           process.removeListener('SIGINT', stop);
@@ -1405,11 +1405,11 @@ async function dev(projectInput, options = {}) {
         process.once('SIGTERM', stop);
       });
     } else {
-      console.log(`Mantis: launching Chromium dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''}`);
+      console.log(`Caliris: launching Chromium dev mode${prepared.devUrl ? ` (${prepared.devUrl})` : ''}`);
       await run(electronBin, [prepared.generated], prepared.project, {
-        MANTIS_DEV_MODE: '1',
+        CALIRIS_DEV_MODE: '1',
         ...backendEnv,
-        ...(options.devtools ? { MANTIS_OPEN_DEVTOOLS: '1' } : {}),
+        ...(options.devtools ? { CALIRIS_OPEN_DEVTOOLS: '1' } : {}),
       });
     }
   } finally {
@@ -1494,7 +1494,7 @@ function debArchitecture(arch) {
 function buildNsisScript(prepared, fullAppDir, exeName, iconPath, setupOut) {
   const assocInstall = [];
   const assocUninstall = [];
-  const progIdBase = (prepared.identifier || `app.mantis.${slug(prepared.name)}`).replace(/[^a-zA-Z0-9.]/g, '');
+  const progIdBase = (prepared.identifier || `app.caliris.${slug(prepared.name)}`).replace(/[^a-zA-Z0-9.]/g, '');
   if (Array.isArray(prepared.fileAssociations)) {
     for (const assoc of prepared.fileAssociations) {
       for (const ext of assoc.ext) {
@@ -1598,7 +1598,7 @@ async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
 
   if (await commandExists('makensis')) {
     const setupOut = path.join(targetPlatformOut, `${baseName}-setup-${targetArch}.exe`);
-    const nsisDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-nsis-'));
+    const nsisDir = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-nsis-'));
     try {
       const files = await fs.readdir(fullAppDir);
       const exeName = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.toLowerCase().includes('uninstall')) || `${prepared.name}.exe`;
@@ -1606,7 +1606,7 @@ async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
       const nsiScript = buildNsisScript(prepared, fullAppDir, exeName, iconPath, setupOut);
       const nsiFile = path.join(nsisDir, 'installer.nsi');
       await fs.writeFile(nsiFile, nsiScript);
-      console.log(`Mantis: creating Windows NSIS installer (${path.basename(setupOut)})`);
+      console.log(`Caliris: creating Windows NSIS installer (${path.basename(setupOut)})`);
       await run('makensis', [nsiFile], targetPlatformOut);
       return setupOut;
     } finally {
@@ -1615,7 +1615,7 @@ async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
   }
 
   const zipOut = path.join(targetPlatformOut, `${baseName}-win32-${targetArch}.zip`);
-  console.log(`Mantis: makensis not found; creating Windows ZIP archive (${path.basename(zipOut)})`);
+  console.log(`Caliris: makensis not found; creating Windows ZIP archive (${path.basename(zipOut)})`);
   await run('powershell', ['-NoProfile', '-Command', `Compress-Archive -Path '${fullAppDir}' -DestinationPath '${zipOut}' -Force`], targetPlatformOut);
   return zipOut;
 }
@@ -1632,7 +1632,7 @@ async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
     const appSlug = slug(prepared.name);
     const debArch = debArchitecture(targetArch);
     debOut = path.join(targetPlatformOut, `${baseName}-linux-${debArch}.deb`);
-    const debStage = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-deb-'));
+    const debStage = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-deb-'));
     try {
       const files = await fs.readdir(fullAppDir);
       let execName = appSlug;
@@ -1673,10 +1673,10 @@ async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
         `Priority: optional`,
         `Architecture: ${debArch}`,
         `Maintainer: ${prepared.name} <noreply@localhost>`,
-        `Description: ${prepared.name} desktop application packaged with Mantis`,
+        `Description: ${prepared.name} desktop application packaged with Caliris`,
       ].join('\n') + '\n';
       await fs.writeFile(path.join(debStage, 'DEBIAN', 'control'), control);
-      console.log(`Mantis: creating Linux .deb package (${path.basename(debOut)})`);
+      console.log(`Caliris: creating Linux .deb package (${path.basename(debOut)})`);
       await run('dpkg-deb', ['--build', debStage, debOut], targetPlatformOut);
     } finally {
       await fs.rm(debStage, { recursive: true, force: true });
@@ -1684,7 +1684,7 @@ async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
   }
 
   const tarOut = path.join(targetPlatformOut, `${baseName}-linux-${targetArch}.tar.gz`);
-  console.log(`Mantis: creating Linux tar.gz archive (${path.basename(tarOut)})`);
+  console.log(`Caliris: creating Linux tar.gz archive (${path.basename(tarOut)})`);
   await run('tar', ['-czf', tarOut, '-C', targetPlatformOut, appDir], targetPlatformOut);
   return debOut || tarOut;
 }
@@ -1693,18 +1693,18 @@ async function createInstaller(targetPlatformOut, prepared, targetPlatform = pro
   const baseName = `${slug(prepared.name)}-${prepared.version}`;
   if (targetPlatform === 'darwin') {
     if (process.platform !== 'darwin') {
-      console.warn('Mantis: skipping .dmg creation (hdiutil requires macOS host)');
+      console.warn('Caliris: skipping .dmg creation (hdiutil requires macOS host)');
       return null;
     }
     const entries = await fs.readdir(targetPlatformOut);
     const appBundle = entries.find((e) => e.endsWith('.app'));
     if (!appBundle) return null;
-    const dmgStage = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-dmg-'));
+    const dmgStage = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-dmg-'));
     try {
       await fs.cp(path.join(targetPlatformOut, appBundle), path.join(dmgStage, appBundle), { recursive: true, verbatimSymlinks: true });
       await fs.symlink('/Applications', path.join(dmgStage, 'Applications'));
       const dmgOut = path.join(targetPlatformOut, `${baseName}.dmg`);
-      console.log(`Mantis: creating macOS DMG installer (${path.basename(dmgOut)})`);
+      console.log(`Caliris: creating macOS DMG installer (${path.basename(dmgOut)})`);
       await run('hdiutil', ['create', '-volname', prepared.name, '-srcfolder', dmgStage, '-ov', '-format', 'UDZO', dmgOut], targetPlatformOut);
       return dmgOut;
     } finally {
@@ -1713,13 +1713,13 @@ async function createInstaller(targetPlatformOut, prepared, targetPlatform = pro
   }
   if (targetPlatform === 'win32') {
     if (process.platform !== 'win32') {
-      console.warn('Mantis: skipping Windows installer creation (requires Windows host)');
+      console.warn('Caliris: skipping Windows installer creation (requires Windows host)');
       return null;
     }
     return createWindowsInstaller(targetPlatformOut, prepared, targetArch);
   }
   if (process.platform === 'win32') {
-    console.warn('Mantis: skipping Linux package creation (requires macOS/Linux host)');
+    console.warn('Caliris: skipping Linux package creation (requires macOS/Linux host)');
     return null;
   }
   return createLinuxInstallers(targetPlatformOut, prepared, targetArch);
@@ -1728,7 +1728,7 @@ async function createInstaller(targetPlatformOut, prepared, targetPlatform = pro
 function configurePackSigning(packOptions, prepared, targetPlatform) {
   const signing = prepared.signing;
   if (targetPlatform === 'darwin' && process.platform === 'darwin') {
-    const identity = signing?.identity || process.env.MANTIS_MAC_IDENTITY || process.env.CSC_NAME;
+    const identity = signing?.identity || process.env.CALIRIS_MAC_IDENTITY || process.env.CSC_NAME;
     const shouldSign = Boolean(signing?.enabled || identity);
     if (shouldSign) {
       packOptions.osxSign = {
@@ -1757,8 +1757,8 @@ function configurePackSigning(packOptions, prepared, targetPlatform) {
       }
     }
   } else if (targetPlatform === 'win32' && process.platform === 'win32') {
-    const certFile = process.env.MANTIS_WIN_CERT_FILE || process.env.CSC_LINK;
-    const certPass = process.env.MANTIS_WIN_CERT_PASSWORD || process.env.CSC_KEY_PASSWORD;
+    const certFile = process.env.CALIRIS_WIN_CERT_FILE || process.env.CSC_LINK;
+    const certPass = process.env.CALIRIS_WIN_CERT_PASSWORD || process.env.CSC_KEY_PASSWORD;
     if (certFile) {
       packOptions.windowsSign = {
         certificateFile: certFile,
@@ -1836,7 +1836,7 @@ async function generateUpdateManifest(targetPlatformOut, prepared, targetPlatfor
     `releaseDate: '${new Date().toISOString()}'`,
   ];
   await fs.writeFile(manifestPath, lines.join('\n') + '\n');
-  console.log(`Mantis: wrote update manifest (${manifestName})`);
+  console.log(`Caliris: wrote update manifest (${manifestName})`);
   return manifestPath;
 }
 
@@ -1844,27 +1844,27 @@ async function build(projectInput, outOrOptions) {
   const options = typeof outOrOptions === 'string' ? { out: outOrOptions } : (outOrOptions || {});
   const { platform: targetPlatform, arch: targetArch } = validateBuildTarget(options.platform, options.arch);
   const project = path.resolve(projectInput);
-  const generated = path.join(project, '.mantis', 'generated');
-  const out = path.resolve(options.out || path.join(project, 'mantis-dist'));
+  const generated = path.join(project, '.caliris', 'generated');
+  const out = path.resolve(options.out || path.join(project, 'caliris-dist'));
   if (out === project || project.startsWith(out + path.sep)) throw new Error('Output directory cannot contain the project');
   if (out === generated || out.startsWith(generated + path.sep) || generated.startsWith(out + path.sep)) {
-    throw new Error('Output directory cannot overlap Mantis build files');
+    throw new Error('Output directory cannot overlap Caliris build files');
   }
-  if (await exists(out) && !(await exists(path.join(out, '.mantis-output')))) {
-    throw new Error(`Output directory already exists and was not created by Mantis: ${out}`);
+  if (await exists(out) && !(await exists(path.join(out, '.caliris-output')))) {
+    throw new Error(`Output directory already exists and was not created by Caliris: ${out}`);
   }
   const prepared = await prepare(project);
   if (prepared.backend && (targetPlatform !== process.platform || (targetArch !== process.arch && targetArch !== 'universal'))) {
     const nativePkgs = await findNativeAddonPackages(path.join(project, 'node_modules'));
     if (nativePkgs.size) {
       console.warn(
-        `Mantis: warning — cross-building (${targetPlatform}/${targetArch}) with native addons (${[...nativePkgs].join(', ')}) compiled on ${process.platform}/${process.arch}`
+        `Caliris: warning — cross-building (${targetPlatform}/${targetArch}) with native addons (${[...nativePkgs].join(', ')}) compiled on ${process.platform}/${process.arch}`
       );
     }
   }
-  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-pack-'));
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-pack-'));
   try {
-    console.log(`Mantis: packaging ${targetPlatform}/${targetArch} Chromium desktop app`);
+    console.log(`Caliris: packaging ${targetPlatform}/${targetArch} Chromium desktop app`);
     const packOptions = {
       dir: prepared.generated,
       out: staging,
@@ -1923,8 +1923,8 @@ async function build(projectInput, outOrOptions) {
         await generateUpdateManifest(targetPlatformOut, prepared, targetPlatform);
       }
     }
-    await fs.writeFile(path.join(out, '.mantis-output'), 'Generated by Mantis.\n');
-    console.log(`Mantis: desktop app ready in ${out}`);
+    await fs.writeFile(path.join(out, '.caliris-output'), 'Generated by Caliris.\n');
+    console.log(`Caliris: desktop app ready in ${out}`);
   } finally {
     await fs.rm(staging, { recursive: true, force: true });
   }
@@ -1965,14 +1965,14 @@ async function findPackagedExecutable(project, out) {
 
 async function preview(projectInput, options = {}) {
   const project = path.resolve(projectInput);
-  const out = path.resolve(options.out || path.join(project, 'mantis-dist'));
+  const out = path.resolve(options.out || path.join(project, 'caliris-dist'));
   let executable = options.rebuild ? null : await findPackagedExecutable(project, out);
   if (!executable) {
     await build(project, { out });
     executable = await findPackagedExecutable(project, out);
   }
   if (!executable) throw new Error(`Could not locate packaged app executable in ${out}`);
-  console.log(`Mantis: previewing ${executable}`);
+  console.log(`Caliris: previewing ${executable}`);
   await run(executable, [], path.dirname(executable));
 }
 
@@ -1981,9 +1981,9 @@ async function initCi(projectInput) {
   const stat = await fs.stat(project).catch(() => null);
   if (!stat?.isDirectory()) throw new Error(`Project directory does not exist: ${project}`);
   const workflowDir = path.join(project, '.github', 'workflows');
-  const workflowFile = path.join(workflowDir, 'mantis-release.yml');
+  const workflowFile = path.join(workflowDir, 'caliris-release.yml');
   await fs.mkdir(workflowDir, { recursive: true });
-  const yaml = `name: Build Mantis Desktop App
+  const yaml = `name: Build Caliris Desktop App
 
 on:
   push:
@@ -2002,22 +2002,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npx github:loftytechlabs-dev/mantis doctor
-      - run: npx github:loftytechlabs-dev/mantis build --installer
+      - run: npx github:loftytechlabs-dev/caliris doctor
+      - run: npx github:loftytechlabs-dev/caliris build --installer
         env:
           CSC_LINK: \${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: \${{ secrets.CSC_KEY_PASSWORD }}
-          MANTIS_MAC_IDENTITY: \${{ secrets.MANTIS_MAC_IDENTITY }}
+          CALIRIS_MAC_IDENTITY: \${{ secrets.CALIRIS_MAC_IDENTITY }}
           APPLE_ID: \${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: \${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: \${{ secrets.APPLE_TEAM_ID }}
       - uses: actions/upload-artifact@v4
         with:
-          name: mantis-app-\${{ matrix.os }}
-          path: mantis-dist/
+          name: caliris-app-\${{ matrix.os }}
+          path: caliris-dist/
 `;
   await fs.writeFile(workflowFile, yaml);
-  console.log(`Mantis: created release workflow at ${workflowFile}`);
+  console.log(`Caliris: created release workflow at ${workflowFile}`);
   return workflowFile;
 }
 
@@ -2025,16 +2025,16 @@ async function init(projectInput, options = {}) {
   const project = path.resolve(projectInput);
   const stat = await fs.stat(project).catch(() => null);
   if (!stat?.isDirectory()) throw new Error(`Project directory does not exist: ${project}`);
-  const configPath = path.join(project, 'mantis.config.json');
+  const configPath = path.join(project, 'caliris.config.json');
   if (!options.force && (await exists(configPath))) {
-    throw new Error(`mantis.config.json already exists at ${configPath} (pass --force to overwrite)`);
+    throw new Error(`caliris.config.json already exists at ${configPath} (pass --force to overwrite)`);
   }
 
   const pkg = await readJson(path.join(project, 'package.json'));
   const name = safeName(pkg.productName || pkg.name || path.basename(project));
   const version = typeof pkg.version === 'string' && /^\d+\.\d+\.\d+/.test(pkg.version) ? pkg.version : '0.1.0';
   const appSegment = slug(name).replace(/-/g, '').replace(/^[^a-zA-Z]+/, '') || 'app';
-  const identifier = `app.mantis.${appSegment}`;
+  const identifier = `app.caliris.${appSegment}`;
 
   const config = {
     name,
@@ -2073,7 +2073,7 @@ async function init(projectInput, options = {}) {
   };
 
   await fs.writeFile(configPath, JSON.stringify(config, null, 2) + '\n');
-  console.log(`Mantis: created ${configPath}`);
+  console.log(`Caliris: created ${configPath}`);
 
   let typesPath = null;
   const hasTs = Boolean(
@@ -2083,10 +2083,10 @@ async function init(projectInput, options = {}) {
   );
   if (hasTs) {
     const destDir = (await exists(path.join(project, 'src'))) ? path.join(project, 'src') : project;
-    typesPath = path.join(destDir, 'mantis-env.d.ts');
+    typesPath = path.join(destDir, 'caliris-env.d.ts');
     if (options.force || !(await exists(typesPath))) {
-      await fs.copyFile(path.join(__dirname, '..', 'types', 'mantis.d.ts'), typesPath);
-      console.log(`Mantis: created TypeScript definitions at ${typesPath}`);
+      await fs.copyFile(path.join(__dirname, '..', 'types', 'caliris.d.ts'), typesPath);
+      console.log(`Caliris: created TypeScript definitions at ${typesPath}`);
     }
   }
 
@@ -2154,7 +2154,7 @@ async function doctor(projectInput = '.') {
     config = loaded.config;
     configLabel = loaded.fileName;
   } catch (err) {
-    add('config', 'fail', `mantis config error: ${err.message}`);
+    add('config', 'fail', `caliris config error: ${err.message}`);
   }
 
   if (configLabel) {
@@ -2184,7 +2184,7 @@ async function doctor(projectInput = '.') {
       add('config', 'fail', `${configLabel} error: ${err.message}`);
     }
   } else if (!checks.some((c) => c.name === 'config')) {
-    add('config', 'pass', 'No mantis config file (using zero-config defaults)');
+    add('config', 'pass', 'No caliris config file (using zero-config defaults)');
   }
 
   for (const [label, iconRel] of [['icon', config.icon], ['tray.icon', config.tray?.icon]]) {
@@ -2213,7 +2213,7 @@ async function doctor(projectInput = '.') {
         add('appEntry', 'pass', `Frontend entry found: ${path.join(frontend.directory, 'index.html')}`);
       } catch (err) {
         if (pkg.scripts?.build || pkg.scripts?.dev) {
-          add('appEntry', 'warn', `No built index.html yet (${err.message}); run build or mantis dev`);
+          add('appEntry', 'warn', `No built index.html yet (${err.message}); run build or caliris dev`);
         } else {
           add('appEntry', 'fail', err.message);
         }
@@ -2251,8 +2251,8 @@ function templateFiles(templateName, appName, appSlug) {
     version: '0.1.0',
     private: true,
     scripts: {
-      dev: 'mantis dev',
-      build: 'mantis build',
+      dev: 'caliris dev',
+      build: 'caliris build',
     },
   };
 
@@ -2260,7 +2260,7 @@ function templateFiles(templateName, appName, appSlug) {
     return {
       files: {
         'package.json': JSON.stringify(pkgBase, null, 2) + '\n',
-        'mantis.config.json': JSON.stringify({
+        'caliris.config.json': JSON.stringify({
           name: appName,
           version: '0.1.0',
           window: {
@@ -2293,12 +2293,12 @@ function templateFiles(templateName, appName, appSlug) {
 `,
         'renderer.js': `const statusEl = document.getElementById('status');
 async function init() {
-  await window.mantis.db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, created_at TEXT NOT NULL)');
-  const rows = await window.mantis.db.query('SELECT * FROM notes ORDER BY id DESC LIMIT 5');
+  await window.caliris.db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, created_at TEXT NOT NULL)');
+  const rows = await window.caliris.db.query('SELECT * FROM notes ORDER BY id DESC LIMIT 5');
   statusEl.textContent = \`Stored notes in SQLite: \${rows.length}\`;
 }
 document.getElementById('save-btn').addEventListener('click', async () => {
-  await window.mantis.db.run('INSERT INTO notes (body, created_at) VALUES (?, ?)', ['Hello from Mantis', new Date().toISOString()]);
+  await window.caliris.db.run('INSERT INTO notes (body, created_at) VALUES (?, ?)', ['Hello from Caliris', new Date().toISOString()]);
   await init();
 });
 init();
@@ -2329,7 +2329,7 @@ init();
             vite: '^6.0.0',
           },
         }, null, 2) + '\n',
-        'mantis.config.ts': `import { defineConfig } from 'mantis-desktop';
+        'caliris.config.ts': `import { defineConfig } from 'caliris';
 
 export default defineConfig({
   name: ${JSON.stringify(appName)},
@@ -2376,12 +2376,12 @@ createRoot(document.getElementById('root')).render(<App />);
 export default function App() {
   const [count, setCount] = useState(0);
   useEffect(() => {
-    window.mantis?.app?.setBadgeCount(count);
+    window.caliris?.app?.setBadgeCount(count);
   }, [count]);
   return (
     <main style={{ fontFamily: 'system-ui', padding: '2rem', color: '#f8fafc', background: '#0b1120', minHeight: '100vh' }}>
       <h1>${appName}</h1>
-      <p>React + Vite + Mantis TypeScript config ready.</p>
+      <p>React + Vite + Caliris TypeScript config ready.</p>
       <button onClick={() => setCount((c) => c + 1)}>Badge Count: {count}</button>
     </main>
   );
@@ -2407,7 +2407,7 @@ export default function App() {
             express: '^4.21.2',
           },
         }, null, 2) + '\n',
-        'mantis.config.json': JSON.stringify({
+        'caliris.config.json': JSON.stringify({
           name: appName,
           version: '0.1.0',
           backend: {
@@ -2465,17 +2465,17 @@ app.listen(port, host, () => {
     async function load() {
       const health = await fetch('/api/health').then((r) => r.json());
       document.getElementById('api-status').textContent = 'Express API: ' + (health.ok ? 'Online' : 'Offline');
-      if (window.mantis?.db) {
-        await window.mantis.db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)');
-        const rows = await window.mantis.db.query('SELECT * FROM items ORDER BY id DESC');
+      if (window.caliris?.db) {
+        await window.caliris.db.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)');
+        const rows = await window.caliris.db.query('SELECT * FROM items ORDER BY id DESC');
         document.getElementById('notes').innerHTML = rows.map((r) => '<li>' + r.text.replace(/</g, '&lt;') + '</li>').join('');
       }
     }
     document.getElementById('note-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const input = document.getElementById('note-input');
-      if (window.mantis?.db) {
-        await window.mantis.db.run('INSERT INTO items (text) VALUES (?)', [input.value]);
+      if (window.caliris?.db) {
+        await window.caliris.db.run('INSERT INTO items (text) VALUES (?)', [input.value]);
       }
       input.value = '';
       await load();
@@ -2492,7 +2492,7 @@ app.listen(port, host, () => {
 
   return {
     files: {
-      'mantis.config.json': JSON.stringify({
+      'caliris.config.json': JSON.stringify({
         name: appName,
         version: '0.1.0',
         backend: {
@@ -2589,18 +2589,18 @@ async function create(targetDirInput, options = {}) {
     await fs.writeFile(fullPath, contents, 'utf8');
     createdFiles.push(relPath);
   }
-  console.log(`Mantis: created ${templateName} app at ${directory}`);
-  console.log(`Next steps:\n  cd ${directory}${spec.needsNpmInstall ? '\n  npm install' : ''}\n  mantis dev`);
+  console.log(`Caliris: created ${templateName} app at ${directory}`);
+  console.log(`Next steps:\n  cd ${directory}${spec.needsNpmInstall ? '\n  npm install' : ''}\n  caliris dev`);
   return { directory, template: templateName, files: createdFiles };
 }
 
 async function eject(projectInput, options = {}) {
   const project = path.resolve(projectInput);
-  const out = path.resolve(options.out || path.join(project, 'mantis-ejected'));
+  const out = path.resolve(options.out || path.join(project, 'caliris-ejected'));
   if (out === project || project.startsWith(out + path.sep)) {
     throw new Error('Eject output directory cannot contain the project');
   }
-  if ((await exists(out)) && !options.force && !(await exists(path.join(out, '.mantis-ejected')))) {
+  if ((await exists(out)) && !options.force && !(await exists(path.join(out, '.caliris-ejected')))) {
     throw new Error(`Eject directory already exists: ${out} (pass --force to overwrite)`);
   }
   const prepared = await prepare(project);
@@ -2621,8 +2621,8 @@ async function eject(projectInput, options = {}) {
     },
   };
   await fs.writeFile(path.join(out, 'package.json'), JSON.stringify(ejectedPkg, null, 2) + '\n');
-  await fs.writeFile(path.join(out, '.mantis-ejected'), 'Ejected from Mantis.\n');
-  console.log(`Mantis: ejected standalone Electron project to ${out}`);
+  await fs.writeFile(path.join(out, '.caliris-ejected'), 'Ejected from Caliris.\n');
+  console.log(`Caliris: ejected standalone Electron project to ${out}`);
   console.log(`Next steps:\n  cd ${out}\n  npm install\n  npm start`);
   return out;
 }
