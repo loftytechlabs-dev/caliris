@@ -572,6 +572,72 @@ function validateAppMenu(raw) {
   return parsed.length ? parsed : null;
 }
 
+function validateDbConfig(raw) {
+  if (raw === undefined) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('db must be an object');
+  }
+  if (raw.name !== undefined) {
+    if (typeof raw.name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(raw.name)) {
+      throw new Error('db.name must match /^[a-zA-Z0-9_-]{1,64}$/');
+    }
+  }
+  if (raw.migrationsDir !== undefined) {
+    validateRelativePath(raw.migrationsDir, 'db.migrationsDir');
+  }
+  return {
+    name: raw.name || 'app',
+    ...(raw.migrationsDir ? { migrationsDir: raw.migrationsDir } : {}),
+  };
+}
+
+async function loadDbMigrations(project, dbConfig) {
+  const dirRel = dbConfig?.migrationsDir || 'migrations';
+  const dirAbs = path.join(project, dirRel);
+  const existsDir = await exists(dirAbs);
+  if (!existsDir) {
+    if (dbConfig?.migrationsDir) {
+      throw new Error(`db.migrationsDir does not exist: ${dbConfig.migrationsDir}`);
+    }
+    return dbConfig ? { name: dbConfig.name, migrations: [] } : null;
+  }
+  await assertInsideProject(project, dirAbs, 'db.migrationsDir');
+  const entries = (await fs.readdir(dirAbs)).filter((f) => f.endsWith('.sql')).sort();
+  if (!entries.length && !dbConfig?.migrationsDir) {
+    return dbConfig ? { name: dbConfig.name, migrations: [] } : null;
+  }
+  const seen = new Set();
+  const migrations = [];
+  for (const fileName of entries) {
+    const match = /^(\d+)[_-]?([a-zA-Z0-9._-]+)?\.sql$/.exec(fileName);
+    if (!match) {
+      throw new Error(`Migration filename must start with a positive version number (e.g. 001_init.sql): ${fileName}`);
+    }
+    const version = Number(match[1]);
+    if (!Number.isSafeInteger(version) || version < 1) {
+      throw new Error(`Migration version must be >= 1 in ${fileName}`);
+    }
+    if (seen.has(version)) {
+      throw new Error(`Duplicate migration version ${version} in ${fileName}`);
+    }
+    seen.add(version);
+    const sql = await fs.readFile(path.join(dirAbs, fileName), 'utf8');
+    if (!sql.trim()) {
+      throw new Error(`Migration file cannot be empty: ${fileName}`);
+    }
+    migrations.push({
+      version,
+      name: match[2] || fileName,
+      sql,
+    });
+  }
+  migrations.sort((a, b) => a.version - b.version);
+  return {
+    name: dbConfig?.name || 'app',
+    migrations,
+  };
+}
+
 function validateUpdaterConfig(raw) {
   if (!raw) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('updater must be an object');
@@ -927,6 +993,7 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     protocol: options.protocol || null,
     ...(options.fileAssociations?.length ? { fileAssociations: options.fileAssociations } : {}),
     ...(options.menu?.length ? { menu: options.menu } : {}),
+    ...(options.db ? { db: options.db } : {}),
     updater: options.updater || null,
     ...(options.splash !== undefined ? { splash: options.splash } : {}),
     devUrl: options.devUrl || null,
@@ -1040,6 +1107,8 @@ async function prepare(projectInput, prepareOptions = {}) {
   const protocol = validateProtocol(config.protocol);
   const fileAssociations = validateFileAssociations(config.fileAssociations);
   const appMenu = validateAppMenu(config.menu);
+  const dbConfig = validateDbConfig(config.db);
+  const dbResolved = await loadDbMigrations(project, dbConfig);
   const updater = validateUpdaterConfig(config.updater);
   const locales = validateLocalesConfig(config.locales);
   const signing = validateSigningConfig(config.signing);
@@ -1121,6 +1190,7 @@ async function prepare(projectInput, prepareOptions = {}) {
     protocol,
     fileAssociations,
     menu: appMenu,
+    db: dbResolved,
     updater,
     icon: config.icon,
     devUrl: prepareOptions.mode === 'dev' ? devUrl : undefined,
@@ -1142,6 +1212,7 @@ async function prepare(projectInput, prepareOptions = {}) {
     protocol,
     fileAssociations,
     menu: appMenu,
+    db: dbResolved,
     updater,
     locales,
     signing,
@@ -1420,6 +1491,104 @@ function debArchitecture(arch) {
   return arch;
 }
 
+function buildNsisScript(prepared, fullAppDir, exeName, iconPath, setupOut) {
+  const assocInstall = [];
+  const assocUninstall = [];
+  const progIdBase = (prepared.identifier || `app.mantis.${slug(prepared.name)}`).replace(/[^a-zA-Z0-9.]/g, '');
+  if (Array.isArray(prepared.fileAssociations)) {
+    for (const assoc of prepared.fileAssociations) {
+      for (const ext of assoc.ext) {
+        const progId = `${progIdBase}.${ext}`;
+        assocInstall.push(
+          `  WriteRegStr HKCU "Software\\Classes\\.${ext}" "" "${progId}"`,
+          `  WriteRegStr HKCU "Software\\Classes\\${progId}" "" "${assoc.name}"`,
+          `  WriteRegStr HKCU "Software\\Classes\\${progId}\\DefaultIcon" "" "$INSTDIR\\${exeName},0"`,
+          `  WriteRegStr HKCU "Software\\Classes\\${progId}\\shell\\open\\command" "" '"$INSTDIR\\${exeName}" "%1"'`
+        );
+        assocUninstall.push(
+          `  DeleteRegKey HKCU "Software\\Classes\\${progId}"`
+        );
+      }
+    }
+  }
+  return [
+    `!include "MUI2.nsh"`,
+    `Name "${prepared.name}"`,
+    `OutFile "${setupOut}"`,
+    `InstallDir "$LOCALAPPDATA\\Programs\\${slug(prepared.name)}"`,
+    `RequestExecutionLevel user`,
+    `!define MUI_ICON "${iconPath}"`,
+    `!insertmacro MUI_PAGE_DIRECTORY`,
+    `!insertmacro MUI_PAGE_INSTFILES`,
+    `!insertmacro MUI_UNPAGE_CONFIRM`,
+    `!insertmacro MUI_UNPAGE_INSTFILES`,
+    `!insertmacro MUI_LANGUAGE "English"`,
+    `Section "Install"`,
+    `  SetOutPath "$INSTDIR"`,
+    `  File /r "${fullAppDir}\\*.*"`,
+    `  WriteUninstaller "$INSTDIR\\Uninstall.exe"`,
+    `  CreateDirectory "$SMPROGRAMS\\${prepared.name}"`,
+    `  CreateShortcut "$SMPROGRAMS\\${prepared.name}\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
+    `  CreateShortcut "$DESKTOP\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
+    ...assocInstall,
+    `SectionEnd`,
+    `Section "Uninstall"`,
+    ...assocUninstall,
+    `  Delete "$DESKTOP\\${prepared.name}.lnk"`,
+    `  RMDir /r "$SMPROGRAMS\\${prepared.name}"`,
+    `  RMDir /r "$INSTDIR"`,
+    `SectionEnd`,
+  ].join('\n');
+}
+
+const LINUX_KNOWN_MIME_TYPES = {
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  txt: 'text/plain',
+  json: 'application/json',
+  csv: 'text/csv',
+  html: 'text/html',
+  htm: 'text/html',
+  xml: 'application/xml',
+  yml: 'application/yaml',
+  yaml: 'application/yaml',
+  pdf: 'application/pdf',
+};
+
+function buildLinuxDesktopEntry(prepared, appSlug) {
+  const mimeTypes = [];
+  if (prepared.protocol) mimeTypes.push(`x-scheme-handler/${prepared.protocol}`);
+  const customExts = [];
+  if (Array.isArray(prepared.fileAssociations)) {
+    for (const assoc of prepared.fileAssociations) {
+      for (const ext of assoc.ext) {
+        const mime = LINUX_KNOWN_MIME_TYPES[ext] || `application/x-${appSlug}-${ext}`;
+        if (!mimeTypes.includes(mime)) mimeTypes.push(mime);
+        if (!LINUX_KNOWN_MIME_TYPES[ext]) customExts.push({ ext, mime, comment: assoc.name });
+      }
+    }
+  }
+  const desktopLines = [
+    '[Desktop Entry]',
+    'Type=Application',
+    `Name=${prepared.name}`,
+    `Exec=/usr/bin/${appSlug} %U`,
+    `Icon=${appSlug}`,
+    'Categories=Utility;',
+    'Terminal=false',
+  ];
+  if (mimeTypes.length) desktopLines.push(`MimeType=${mimeTypes.join(';')};`);
+  const mimeXml = customExts.length
+    ? [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">',
+        ...customExts.map((item) => `  <mime-type type="${item.mime}">\n    <comment>${item.comment}</comment>\n    <glob pattern="*.${item.ext}"/>\n  </mime-type>`),
+        '</mime-info>',
+      ].join('\n') + '\n'
+    : null;
+  return { desktop: desktopLines.join('\n') + '\n', mimeXml };
+}
+
 async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
   const baseName = `${slug(prepared.name)}-${prepared.version}`;
   const entries = await fs.readdir(targetPlatformOut);
@@ -1434,32 +1603,7 @@ async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
       const files = await fs.readdir(fullAppDir);
       const exeName = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.toLowerCase().includes('uninstall')) || `${prepared.name}.exe`;
       const iconPath = path.join(prepared.generated, 'icon.ico');
-      const nsiScript = [
-        `!include "MUI2.nsh"`,
-        `Name "${prepared.name}"`,
-        `OutFile "${setupOut}"`,
-        `InstallDir "$LOCALAPPDATA\\Programs\\${slug(prepared.name)}"`,
-        `RequestExecutionLevel user`,
-        `!define MUI_ICON "${iconPath}"`,
-        `!insertmacro MUI_PAGE_DIRECTORY`,
-        `!insertmacro MUI_PAGE_INSTFILES`,
-        `!insertmacro MUI_UNPAGE_CONFIRM`,
-        `!insertmacro MUI_UNPAGE_INSTFILES`,
-        `!insertmacro MUI_LANGUAGE "English"`,
-        `Section "Install"`,
-        `  SetOutPath "$INSTDIR"`,
-        `  File /r "${fullAppDir}\\*.*"`,
-        `  WriteUninstaller "$INSTDIR\\Uninstall.exe"`,
-        `  CreateDirectory "$SMPROGRAMS\\${prepared.name}"`,
-        `  CreateShortcut "$SMPROGRAMS\\${prepared.name}\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
-        `  CreateShortcut "$DESKTOP\\${prepared.name}.lnk" "$INSTDIR\\${exeName}"`,
-        `SectionEnd`,
-        `Section "Uninstall"`,
-        `  Delete "$DESKTOP\\${prepared.name}.lnk"`,
-        `  RMDir /r "$SMPROGRAMS\\${prepared.name}"`,
-        `  RMDir /r "$INSTDIR"`,
-        `SectionEnd`,
-      ].join('\n');
+      const nsiScript = buildNsisScript(prepared, fullAppDir, exeName, iconPath, setupOut);
       const nsiFile = path.join(nsisDir, 'installer.nsi');
       await fs.writeFile(nsiFile, nsiScript);
       console.log(`Mantis: creating Windows NSIS installer (${path.basename(setupOut)})`);
@@ -1510,20 +1654,18 @@ async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
         path.join(prepared.generated, 'icon.png'),
         path.join(debStage, 'usr', 'share', 'icons', 'hicolor', '512x512', 'apps', `${appSlug}.png`)
       );
-      const desktopLines = [
-        '[Desktop Entry]',
-        'Type=Application',
-        `Name=${prepared.name}`,
-        `Exec=/usr/bin/${appSlug} %U`,
-        `Icon=${appSlug}`,
-        'Categories=Utility;',
-        'Terminal=false',
-      ];
-      if (prepared.protocol) desktopLines.push(`MimeType=x-scheme-handler/${prepared.protocol};`);
+      const { desktop, mimeXml } = buildLinuxDesktopEntry(prepared, appSlug);
       await fs.writeFile(
         path.join(debStage, 'usr', 'share', 'applications', `${appSlug}.desktop`),
-        desktopLines.join('\n') + '\n'
+        desktop
       );
+      if (mimeXml) {
+        await fs.mkdir(path.join(debStage, 'usr', 'share', 'mime', 'packages'), { recursive: true });
+        await fs.writeFile(
+          path.join(debStage, 'usr', 'share', 'mime', 'packages', `${appSlug}.xml`),
+          mimeXml
+        );
+      }
       const control = [
         `Package: ${appSlug}`,
         `Version: ${prepared.version}`,
@@ -2026,6 +2168,8 @@ async function doctor(projectInput = '.') {
       validateProtocol(config.protocol);
       validateFileAssociations(config.fileAssociations);
       validateAppMenu(config.menu);
+      const dbCfg = validateDbConfig(config.db);
+      await loadDbMigrations(project, dbCfg);
       validateUpdaterConfig(config.updater);
       validateLocalesConfig(config.locales);
       validateSigningConfig(config.signing);
@@ -2497,6 +2641,8 @@ module.exports = {
   doctor,
   eject,
   initCi,
+  buildNsisScript,
+  buildLinuxDesktopEntry,
   generateUpdateManifest,
   findPackagedExecutable,
   getAvailablePort,

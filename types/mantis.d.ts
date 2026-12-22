@@ -175,6 +175,10 @@ export interface MantisConfig {
   protocol?: string;
   fileAssociations?: MantisFileAssociation[];
   menu?: MantisMenuItem[];
+  db?: {
+    name?: string;
+    migrationsDir?: string;
+  };
   installer?: boolean;
   allowedOrigins?: string[];
   splash?: boolean | {

@@ -1193,7 +1193,7 @@ function getDatabase(dbName) {
     return openDatabases.get(name);
   }
   const { DatabaseSync } = require('node:sqlite');
-  const dbDir = path.join(app.getPath('userData'), 'databases');
+  const dbDir = path.join(app.getPath('userData'), 'mantis-databases');
   fs.mkdirSync(dbDir, { recursive: true });
   const dbPath = path.join(dbDir, `${name}.db`);
   const db = new DatabaseSync(dbPath);
@@ -1227,6 +1227,50 @@ function serializeRunResult(result) {
     changes: Number(result?.changes ?? 0),
     lastInsertRowid,
   };
+}
+
+function runDatabaseMigrations(migrations, dbName) {
+  if (!Array.isArray(migrations)) {
+    throw new Error('Migrations must be an array of { version, sql, name? }.');
+  }
+  const normalized = migrations.map((m) => {
+    if (!m || typeof m !== 'object') {
+      throw new Error('Each migration must be an object { version, sql, name? }.');
+    }
+    if (!Number.isSafeInteger(m.version) || m.version < 1) {
+      throw new Error('Migration version must be a positive safe integer.');
+    }
+    assertSafeSql(m.sql);
+    return { version: m.version, sql: m.sql };
+  });
+  normalized.sort((a, b) => a.version - b.version);
+  for (let i = 1; i < normalized.length; i += 1) {
+    if (normalized[i].version === normalized[i - 1].version) {
+      throw new Error(`Duplicate migration version: ${normalized[i].version}`);
+    }
+  }
+
+  const db = getDatabase(dbName);
+  const previousVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  const pending = normalized.filter((m) => m.version > previousVersion);
+  if (!pending.length) {
+    return { previousVersion, currentVersion: previousVersion, applied: [] };
+  }
+
+  const applied = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const m of pending) {
+      db.exec(m.sql);
+      db.exec(`PRAGMA user_version = ${m.version};`);
+      applied.push(m.version);
+    }
+    db.exec('COMMIT');
+    return { previousVersion, currentVersion: applied[applied.length - 1], applied };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }
 
 function closeAllDatabases() {
@@ -1872,47 +1916,7 @@ function registerIpc() {
 
   ipcMain.handle('mantis:db:migrate', (event, migrations, dbName) => {
     assertTrusted(event);
-    if (!Array.isArray(migrations)) {
-      throw new Error('Migrations must be an array of { version, sql, name? }.');
-    }
-    const normalized = migrations.map((m) => {
-      if (!m || typeof m !== 'object') {
-        throw new Error('Each migration must be an object { version, sql, name? }.');
-      }
-      if (!Number.isSafeInteger(m.version) || m.version < 1) {
-        throw new Error('Migration version must be a positive safe integer.');
-      }
-      assertSafeSql(m.sql);
-      return { version: m.version, sql: m.sql };
-    });
-    normalized.sort((a, b) => a.version - b.version);
-    for (let i = 1; i < normalized.length; i += 1) {
-      if (normalized[i].version === normalized[i - 1].version) {
-        throw new Error(`Duplicate migration version: ${normalized[i].version}`);
-      }
-    }
-
-    const db = getDatabase(dbName);
-    const previousVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-    const pending = normalized.filter((m) => m.version > previousVersion);
-    if (!pending.length) {
-      return { previousVersion, currentVersion: previousVersion, applied: [] };
-    }
-
-    const applied = [];
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const m of pending) {
-        db.exec(m.sql);
-        db.exec(`PRAGMA user_version = ${m.version};`);
-        applied.push(m.version);
-      }
-      db.exec('COMMIT');
-      return { previousVersion, currentVersion: applied[applied.length - 1], applied };
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw err;
-    }
+    return runDatabaseMigrations(migrations, dbName);
   });
 
   ipcMain.handle('mantis:menu:set', (event, items) => {
@@ -2266,6 +2270,18 @@ app.whenReady().then(async () => {
   setupDefaultMenu();
   setupTray();
   registerIpc();
+
+  if (Array.isArray(runtime.db?.migrations) && runtime.db.migrations.length) {
+    runDatabaseMigrations(runtime.db.migrations, runtime.db.name || 'app');
+  }
+  if (isDevMode()) {
+    try {
+      fs.writeFileSync(
+        path.join(__dirname, '.mantis-dev-state.json'),
+        JSON.stringify({ databasesDir: path.join(app.getPath('userData'), 'mantis-databases') })
+      );
+    } catch {}
+  }
 
   nativeTheme.on('updated', () => sendToMain('mantis:theme:change', getThemeState()));
   powerMonitor.on('suspend', () => sendToMain('mantis:power:suspend', {}));

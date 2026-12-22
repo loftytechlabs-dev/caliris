@@ -18,6 +18,8 @@ const {
   doctor,
   eject,
   initCi,
+  buildNsisScript,
+  buildLinuxDesktopEntry,
   generateUpdateManifest,
   findPackagedExecutable,
   getAvailablePort,
@@ -878,4 +880,67 @@ test('validates fileAssociations and declarative application menu in runtime con
     menu: [{ label: 'Bad', action: 'unknownAction' }],
   }));
   await assert.rejects(prepare(project), /action must be one of/);
+});
+
+test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer entries, and serves /__mantis/api/db', async (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const project = await fixture({
+    'index.html': '<h1>DB + Associations</h1>',
+    'migrations/002_tags.sql': 'ALTER TABLE notes ADD COLUMN tag TEXT DEFAULT \'none\';',
+    'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);',
+    'mantis.config.json': JSON.stringify({
+      name: 'NotesDbApp',
+      identifier: 'app.mantis.notesdb',
+      protocol: 'notesdb',
+      fileAssociations: [
+        { ext: ['md', 'mynote'], name: 'Notes Document', role: 'Editor' },
+      ],
+      db: { name: 'notesdb', migrationsDir: 'migrations' },
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  assert.equal(prepared.db.name, 'notesdb');
+  assert.deepEqual(prepared.db.migrations.map((m) => m.version), [1, 2]);
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.equal(runtime.db.migrations.length, 2);
+
+  const nsis = buildNsisScript(prepared, 'C:\\app', 'NotesDbApp.exe', 'icon.ico', 'setup.exe');
+  assert.match(nsis, /Software\\Classes\\\.md/);
+  assert.match(nsis, /Software\\Classes\\app\.mantis\.notesdb\.mynote/);
+
+  const linux = buildLinuxDesktopEntry(prepared, 'notesdbapp');
+  assert.match(linux.desktop, /MimeType=x-scheme-handler\/notesdb;text\/markdown;application\/x-notesdbapp-mynote;/);
+  assert.match(linux.mimeXml, /<glob pattern="\*\.mynote"\/>/);
+
+  const dbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mantis-db-insp-'));
+  t.after(() => fs.rm(dbDir, { recursive: true, force: true }));
+  const db = new DatabaseSync(path.join(dbDir, 'notesdb.db'));
+  db.exec('PRAGMA user_version = 2; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES (\'hello db inspector\');');
+  db.close();
+
+  const forwarder = await startMobileForwarder(prepared, { port: 0, databasesDir: dbDir });
+  t.after(() => forwarder.close());
+
+  const insp = await fetch(`${forwarder.localUrl}/__mantis/api/db?db=notesdb&table=notes`).then((r) => r.json());
+  assert.deepEqual(insp.dbs, ['notesdb']);
+  assert.deepEqual(insp.tables, ['notes']);
+  assert.equal(insp.schemaVersion, 2);
+  assert.equal(insp.totalRows, 1);
+  assert.equal(insp.rows[0].body, 'hello db inspector');
+});
+
+test('rejects invalid migration filenames and duplicate versions', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Bad Migration</h1>',
+    'migrations/bad_name.sql': 'SELECT 1;',
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+  await assert.rejects(prepare(project), /positive version number/);
+
+  await fs.rm(path.join(project, 'migrations', 'bad_name.sql'));
+  await fs.writeFile(path.join(project, 'migrations', '001_a.sql'), 'SELECT 1;');
+  await fs.writeFile(path.join(project, 'migrations', '1_b.sql'), 'SELECT 2;');
+  await assert.rejects(prepare(project), /Duplicate migration version/);
 });

@@ -535,6 +535,72 @@ async function startMobileForwarder(prepared, options = {}) {
     }
   };
 
+  const isLoopbackRequest = (req) => {
+    const addr = req.socket?.remoteAddress || '';
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  };
+
+  const resolveDatabasesDir = () => {
+    if (options.databasesDir) return options.databasesDir;
+    const stateFile = path.join(prepared.generated, '.mantis-dev-state.json');
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (parsed?.databasesDir) return parsed.databasesDir;
+    } catch {}
+    if (process.platform === 'darwin') {
+      return path.join(os.homedir(), 'Library', 'Application Support', prepared.name, 'mantis-databases');
+    }
+    if (process.platform === 'win32') {
+      const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+      return path.join(appData, prepared.name, 'mantis-databases');
+    }
+    const configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+    return path.join(configHome, prepared.name, 'mantis-databases');
+  };
+
+  const inspectDatabases = (reqUrl) => {
+    const urlObj = new URL(reqUrl || '/__mantis/api/db', 'http://127.0.0.1');
+    const requestedDb = urlObj.searchParams.get('db') || '';
+    const requestedTable = urlObj.searchParams.get('table') || '';
+    const dbDir = resolveDatabasesDir();
+    if (!fs.existsSync(dbDir)) {
+      return { databasesDir: dbDir, dbs: [], db: null, tables: [], table: null, schemaVersion: 0, totalRows: 0, columns: [], rows: [] };
+    }
+    const dbs = fs.readdirSync(dbDir)
+      .filter((f) => /^[a-zA-Z0-9_-]{1,64}\.db$/.test(f))
+      .map((f) => f.slice(0, -3))
+      .sort();
+    if (!dbs.length) {
+      return { databasesDir: dbDir, dbs: [], db: null, tables: [], table: null, schemaVersion: 0, totalRows: 0, columns: [], rows: [] };
+    }
+    const selectedDb = dbs.includes(requestedDb) ? requestedDb : dbs[0];
+    const dbPath = path.join(dbDir, `${selectedDb}.db`);
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const schemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .all()
+        .map((r) => r.name);
+      const selectedTable = tables.includes(requestedTable) ? requestedTable : (tables[0] || null);
+      let rows = [];
+      let columns = [];
+      let totalRows = 0;
+      if (selectedTable) {
+        const quoted = `"${selectedTable.replace(/"/g, '""')}"`;
+        totalRows = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM ${quoted}`).get()?.cnt ?? 0);
+        rows = db.prepare(`SELECT * FROM ${quoted} LIMIT 100`).all();
+        columns = rows.length
+          ? Object.keys(rows[0])
+          : db.prepare(`PRAGMA table_info(${quoted})`).all().map((c) => c.name);
+      }
+      return { databasesDir: dbDir, dbs, db: selectedDb, tables, table: selectedTable, schemaVersion, totalRows, columns, rows };
+    } finally {
+      db.close();
+    }
+  };
+
   const resolveSidecarArgs = (commandSpec, backendDir, port) => {
     const tokens = Array.isArray(commandSpec)
       ? commandSpec.map(String)
@@ -637,6 +703,21 @@ async function startMobileForwarder(prepared, options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (req.url?.startsWith('/__mantis/api/db')) {
+        if (!isLoopbackRequest(req)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end('{"error":"DB inspector is restricted to localhost"}');
+          return;
+        }
+        const snapshot = inspectDatabases(req.url);
+        const body = JSON.stringify(snapshot, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+        return;
+      }
       if (req.url === '/__mantis' || req.url === '/__mantis/') {
         const lanUrlsNow = getLanAddresses().map((ip) => `http://${ip}:${boundPort}`);
         const qrTarget = tunnel?.url || lanUrlsNow[0] || `http://127.0.0.1:${boundPort}`;
@@ -655,13 +736,20 @@ async function startMobileForwarder(prepared, options = {}) {
   <title>Mantis Dev Dashboard - ${escapeHtml(prepared.name)}</title>
   <style>
     body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; padding: 1.5rem; }
-    .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 1rem; }
+    .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 1rem; }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 1.25rem; }
     .top { display: flex; gap: 1.5rem; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.75rem; }
     h1 { margin: 0 0 0.25rem; font-size: 1.25rem; }
     a { color: #38bdf8; }
-    button { background: #38bdf8; color: #0f172a; border: 0; padding: 0.55rem 1rem; border-radius: 8px; font-weight: 600; cursor: pointer; }
-    pre { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 0.85rem; height: 280px; overflow: auto; font-size: 12px; line-height: 1.45; margin: 0; }
+    select { background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 0.4rem 0.6rem; }
+    button { background: #38bdf8; color: #0f172a; border: 0; padding: 0.5rem 0.95rem; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    pre { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 0.85rem; height: 220px; overflow: auto; font-size: 12px; line-height: 1.45; margin: 0; }
+    .table-wrap { max-height: 260px; overflow: auto; border: 1px solid #1e293b; border-radius: 8px; background: #020617; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 0.45rem 0.65rem; border-bottom: 1px solid #1e293b; }
+    th { background: #0f172a; position: sticky; top: 0; color: #94a3b8; }
+    .meta { color: #94a3b8; font-size: 12px; }
     .err { color: #f87171; } .warn { color: #fbbf24; }
   </style>
 </head>
@@ -674,6 +762,16 @@ async function startMobileForwarder(prepared, options = {}) {
         <button id="reload-btn">Trigger Phone Reload</button>
       </div>
       <div>${qrSvg}</div>
+    </div>
+    <div class="card">
+      <div class="row">
+        <h2 style="margin:0;font-size:1rem;margin-right:auto">SQLite Inspector (<code>window.mantis.db</code>)</h2>
+        <select id="db-select" aria-label="Database"></select>
+        <select id="table-select" aria-label="Table"></select>
+        <button id="db-refresh">Refresh DB</button>
+      </div>
+      <div id="db-meta" class="meta" style="margin-bottom:0.5rem">Loading databases...</div>
+      <div class="table-wrap"><table id="db-table"></table></div>
     </div>
     <div class="card">
       <h2 style="margin-top:0;font-size:1rem">Live Phone &amp; Console Logs</h2>
@@ -697,6 +795,68 @@ async function startMobileForwarder(prepared, options = {}) {
     document.getElementById('reload-btn').addEventListener('click', () => {
       fetch('/__mantis/reload', { method: 'POST' });
     });
+
+    const dbSelect = document.getElementById('db-select');
+    const tableSelect = document.getElementById('table-select');
+    const dbMeta = document.getElementById('db-meta');
+    const dbTable = document.getElementById('db-table');
+    async function loadDb(db, table) {
+      const params = new URLSearchParams();
+      if (db) params.set('db', db);
+      if (table) params.set('table', table);
+      try {
+        const res = await fetch('/__mantis/api/db?' + params.toString());
+        if (!res.ok) {
+          dbMeta.textContent = 'DB inspector is available on localhost only.';
+          return;
+        }
+        const data = await res.json();
+        dbSelect.replaceChildren(...(data.dbs || []).map((name) => {
+          const opt = document.createElement('option');
+          opt.value = name; opt.textContent = name + '.db';
+          opt.selected = name === data.db;
+          return opt;
+        }));
+        tableSelect.replaceChildren(...(data.tables || []).map((name) => {
+          const opt = document.createElement('option');
+          opt.value = name; opt.textContent = name;
+          opt.selected = name === data.table;
+          return opt;
+        }));
+        if (!data.db) {
+          dbMeta.textContent = 'No SQLite databases created yet in ' + data.databasesDir;
+          dbTable.replaceChildren();
+          return;
+        }
+        dbMeta.textContent = data.db + '.db (user_version=' + data.schemaVersion + ') · ' + (data.table ? data.table + ' (' + data.totalRows + ' rows, showing up to 100)' : 'no tables');
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        for (const col of (data.columns || [])) {
+          const th = document.createElement('th');
+          th.textContent = col;
+          hr.appendChild(th);
+        }
+        thead.appendChild(hr);
+        const tbody = document.createElement('tbody');
+        for (const row of (data.rows || [])) {
+          const tr = document.createElement('tr');
+          for (const col of (data.columns || [])) {
+            const td = document.createElement('td');
+            const val = row[col];
+            td.textContent = val === null || val === undefined ? 'NULL' : String(val);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        dbTable.replaceChildren(thead, tbody);
+      } catch (err) {
+        dbMeta.textContent = 'Failed to load DB snapshot: ' + err.message;
+      }
+    }
+    dbSelect.addEventListener('change', () => loadDb(dbSelect.value, ''));
+    tableSelect.addEventListener('change', () => loadDb(dbSelect.value, tableSelect.value));
+    document.getElementById('db-refresh').addEventListener('click', () => loadDb(dbSelect.value, tableSelect.value));
+    loadDb('', '');
   </script>
 </body>
 </html>`;

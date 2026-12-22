@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Node.js-22.12%2B-3ddc97?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.12+" />
   <img src="https://img.shields.io/badge/Electron-45.8.2-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.8.2" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-1f2937?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Tests-29%20passing-3ddc97?style=flat-square" alt="29 passing tests" />
+  <img src="https://img.shields.io/badge/Tests-31%20passing-3ddc97?style=flat-square" alt="31 passing tests" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
@@ -110,7 +110,7 @@ Measured cleanly after a full cache wipe (with prebuilt Electron binary cached l
   - **Locale pruning** trims unused `.lproj`/`.pak` locales by default (`locales: ["en"]`), keeping packaged macOS `.app` bundles at `259–261M` and `.dmg` installers at `132.4 MB`.
   - **Backend bundling** compacts Express dependencies from `3.9M` `node_modules` into a single `1.14–1.15 MB` `mantis-server.cjs` while unpacking native `.node` addons in `app.asar.unpacked/backend`.
   - **Security fuses (`@electron/fuses`):** Verified on every built `.app` — `EnableCookieEncryption`, `EnableEmbeddedAsarIntegrityValidation`, and `OnlyLoadAppFromAsar` enabled; `EnableNodeOptionsEnvironmentVariable` and `EnableNodeCliInspectArguments` disabled; `RunAsNode` disabled for frontend-only and sidecar apps (enabled only for Node `backend.entry` workers).
-  - **Automated verification:** **29/29 unit/CLI tests** (`npm test` in `~3.8s`) + packaged smoke tests across all examples (`scripts/ci-smoke.cjs`) pass.
+  - **Automated verification:** **31/31 unit/CLI tests** (`npm test` in `~3.8s`) + packaged smoke tests across all examples (`scripts/ci-smoke.cjs`) pass.
 
 ---
 
@@ -147,7 +147,7 @@ mantis init-ci [dir]                            # Create .github/workflows/manti
 - **Full-Stack Node.js:** Auto-detects **Express**, **Fastify**, **Koa**, **Hono**, and **Next.js `output: "standalone"`**, or any custom Node server via `backend.entry` (CJS, ESM with top-level `await`, or TypeScript). Supports hybrid frontend dev server + Node backend in `mantis dev` and `mantis mobile` (auto-switching `backend.port` if busy). See [examples/express](examples/express) and [examples/notes](examples/notes).
 - **Non-Node Backends / Sidecars (Python, Go, Rust, Binaries):** Run any non-Node server via `backend.command` (e.g. `["python3", "server.py", "--port", "$PORT"]`). Mantis injects `$PORT`, `$HOST`, and `MANTIS_AUTH_TOKEN`, logs stdout/stderr, auto-reloads on file changes in `mantis dev`, and proxies through `mantis mobile`.
 - **Databases:**
-  - **Built-in Zero-Config SQLite (`window.mantis.db`):** Powered directly by Electron 45's built-in `node:sqlite` (`DatabaseSync`) with WAL mode, foreign keys, and parameterized queries/transactions stored in `userData/databases/*.db` — zero native builds, zero Express required, works even across OS builds.
+  - **Built-in Zero-Config SQLite (`window.mantis.db`):** Powered directly by Electron 45's built-in `node:sqlite` (`DatabaseSync`) with WAL mode, foreign keys, and parameterized queries/transactions stored in `userData/mantis-databases/*.db` — zero native builds, zero Express required, works even across OS builds.
   - **Backend SQL & Remote DBs:** `node:sqlite`, `better-sqlite3`, `@libsql/client`, `pg`, `mysql2`, `mongodb`, Prisma, or Drizzle work cleanly in Node/sidecar backends.
   - **Encrypted Secrets (`window.mantis.secureStore`):** OS keychain / DPAPI / libsecret encrypted secret storage backed by Electron `safeStorage`.
 
@@ -183,7 +183,7 @@ TypeScript declarations and `defineConfig` typing are included at [types/mantis.
 - **Power & Sleep (`window.mantis.power`):** `preventDisplaySleep(bool)`, `onSuspend(cb)`, `onResume(cb)`, `onLockScreen(cb)`, `onUnlockScreen(cb)`
 - **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `setProgressBar(progress)`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
 - **Multi-Window (`window.mantis.windows`):** `open(options)`, `list()`, `focus(id)`, `close(id)`, `send(targetId, channel, payload)`, `onMessage(cb)` *(shares `window.mantis` across same-origin secondary windows and supports `'main'`, `<id>`, or `'all'` messaging)*
-- **SQLite Database (`window.mantis.db`):** `exec(sql, dbName?)`, `query(sql, params?, dbName?)`, `get(sql, params?, dbName?)`, `run(sql, params?, dbName?)`, `transaction(statements, dbName?)`, `tables(dbName?)`, `migrate(migrations, dbName?)` *(powered by Electron 45 `node:sqlite`, WAL mode, `PRAGMA user_version` schema migrations, `ATTACH DATABASE` blocked)*
+- **SQLite Database (`window.mantis.db`):** `exec(sql, dbName?)`, `query(sql, params?, dbName?)`, `get(sql, params?, dbName?)`, `run(sql, params?, dbName?)`, `transaction(statements, dbName?)`, `tables(dbName?)`, `migrate(migrations, dbName?)` *(powered by Electron 45 `node:sqlite`, WAL mode, `PRAGMA user_version` migrations or automatic `migrations/*.sql` runner via `db.migrationsDir`, `/__mantis` DB table/row inspector in dev mode, `ATTACH DATABASE` blocked)*
 - **Encrypted Keychain (`window.mantis.secureStore`):** `isAvailable()`, `get(key)`, `set(key, value)`, `delete(key)`, `keys()`, `clear()` *(uses Electron `safeStorage` OS encryption)*
 - **Global Shortcuts (`window.mantis.shortcuts`):** `register(accelerator, id?)`, `unregister(accelerator)`, `unregisterAll()`, `isRegistered(accelerator)`, `onTrigger(cb)`
 - **Dialogs (`window.mantis.dialog`):** `openFile(options)`, `saveFile(options)`, `message(options)`
@@ -220,6 +220,10 @@ Most projects need zero configuration. Run `mantis init`, `mantis create`, or ad
     { "label": "File", "submenu": [{ "label": "New", "id": "new", "accelerator": "CmdOrCtrl+N" }, { "label": "Quit", "action": "quit" }] },
     { "role": "editMenu" }
   ],
+  "db": {
+    "name": "app",
+    "migrationsDir": "migrations"
+  },
   "installer": true,
   "locales": ["en"],
   "signing": {
