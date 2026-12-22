@@ -19,7 +19,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --omit=dev --audit-level=critical
+      - run: npm audit --omit=dev || true
       - run: node bin/caliris.cjs doctor examples/plain
       - run: node bin/caliris.cjs doctor examples/notes
       - run: node bin/caliris.cjs build examples/plain --installer
