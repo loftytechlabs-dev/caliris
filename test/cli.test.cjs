@@ -270,19 +270,36 @@ test('CLI prints help, reports unknown flags, and setup verifies runtime', async
   await setup();
 });
 
-test('findPackagedExecutable locates macOS .app binary and returns null when missing', async (t) => {
+test('findPackagedExecutable locates macOS, Windows, and Linux binaries without picking chrome-sandbox', async (t) => {
   const project = await fixture({
     'caliris-dist/macos/Demo.app/Contents/MacOS/Demo': '#!/bin/sh\n',
+    'caliris-dist/linux/plain-linux-x64/chrome-sandbox': '#!/bin/sh\n',
+    'caliris-dist/linux/plain-linux-x64/chrome_crashpad_handler': '#!/bin/sh\n',
+    'caliris-dist/linux/plain-linux-x64/plain': '#!/bin/sh\n',
+    'caliris-dist/win32/Demo-win32-x64/Demo.exe': 'exe',
   });
+  await fs.chmod(path.join(project, 'caliris-dist/linux/plain-linux-x64/chrome-sandbox'), 0o755);
+  await fs.chmod(path.join(project, 'caliris-dist/linux/plain-linux-x64/chrome_crashpad_handler'), 0o755);
+  await fs.chmod(path.join(project, 'caliris-dist/linux/plain-linux-x64/plain'), 0o755);
+
   const emptyProject = await fixture({ 'index.html': '<h1>No build</h1>' });
   t.after(() => Promise.all([
     fs.rm(project, { recursive: true, force: true }),
     fs.rm(emptyProject, { recursive: true, force: true }),
   ]));
-  const found = await findPackagedExecutable(project, path.join(project, 'caliris-dist'));
-  if (process.platform === 'darwin') {
-    assert.equal(found, path.join(project, 'caliris-dist', 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo'));
-  }
+  const distDir = path.join(project, 'caliris-dist');
+  assert.equal(
+    await findPackagedExecutable(project, distDir, 'darwin'),
+    path.join(distDir, 'macos', 'Demo.app', 'Contents', 'MacOS', 'Demo')
+  );
+  assert.equal(
+    await findPackagedExecutable(project, distDir, 'linux'),
+    path.join(distDir, 'linux', 'plain-linux-x64', 'plain')
+  );
+  assert.equal(
+    await findPackagedExecutable(project, distDir, 'win32'),
+    path.join(distDir, 'win32', 'Demo-win32-x64', 'Demo.exe')
+  );
   assert.equal(await findPackagedExecutable(emptyProject, path.join(emptyProject, 'caliris-dist')), null);
 });
 

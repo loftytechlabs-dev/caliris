@@ -1620,6 +1620,23 @@ async function createWindowsInstaller(targetPlatformOut, prepared, targetArch) {
   return zipOut;
 }
 
+const LINUX_HELPER_BINARIES = new Set(['chrome-sandbox', 'chrome_crashpad_handler', 'xdg-open', 'xdg-settings']);
+
+async function findLinuxExecutable(dirPath, preferredNames = []) {
+  const files = await fs.readdir(dirPath);
+  for (const name of preferredNames) {
+    if (!name || !files.includes(name)) continue;
+    const st = await fs.lstat(path.join(dirPath, name)).catch(() => null);
+    if (st?.isFile() && (st.mode & 0o111) !== 0) return name;
+  }
+  for (const file of files) {
+    if (LINUX_HELPER_BINARIES.has(file) || file.startsWith('lib') || file.endsWith('.so') || file.includes('.')) continue;
+    const st = await fs.lstat(path.join(dirPath, file)).catch(() => null);
+    if (st?.isFile() && (st.mode & 0o111) !== 0) return file;
+  }
+  return null;
+}
+
 async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
   const baseName = `${slug(prepared.name)}-${prepared.version}`;
   const entries = await fs.readdir(targetPlatformOut);
@@ -1634,15 +1651,7 @@ async function createLinuxInstallers(targetPlatformOut, prepared, targetArch) {
     debOut = path.join(targetPlatformOut, `${baseName}-linux-${debArch}.deb`);
     const debStage = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-deb-'));
     try {
-      const files = await fs.readdir(fullAppDir);
-      let execName = appSlug;
-      for (const file of files) {
-        const st = await fs.lstat(path.join(fullAppDir, file));
-        if (st.isFile() && !file.includes('.') && (st.mode & 0o111) !== 0) {
-          execName = file;
-          break;
-        }
-      }
+      const execName = (await findLinuxExecutable(fullAppDir, [prepared.name, appSlug])) || appSlug;
       const installOptDir = path.join(debStage, 'opt', appSlug);
       await fs.mkdir(path.join(debStage, 'DEBIAN'), { recursive: true });
       await fs.mkdir(path.join(debStage, 'usr', 'bin'), { recursive: true });
@@ -1930,11 +1939,11 @@ async function build(projectInput, outOrOptions) {
   }
 }
 
-async function findPackagedExecutable(project, out) {
-  const platformDir = path.join(out, platformFolder());
+async function findPackagedExecutable(project, out, platform = process.platform) {
+  const platformDir = path.join(out, platformFolder(platform));
   if (!(await exists(platformDir))) return null;
   const entries = await fs.readdir(platformDir);
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     const appName = entries.find((entry) => entry.endsWith('.app'));
     if (!appName) return null;
     const base = appName.slice(0, -4);
@@ -1950,17 +1959,14 @@ async function findPackagedExecutable(project, out) {
   ));
   if (!appDir) return null;
   const dirPath = path.join(platformDir, appDir);
-  const files = await fs.readdir(dirPath);
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
+    const files = await fs.readdir(dirPath);
     const exeName = files.find((f) => f.toLowerCase().endsWith('.exe') && !f.toLowerCase().includes('uninstall'));
     return exeName ? path.join(dirPath, exeName) : null;
   }
-  for (const file of files) {
-    const full = path.join(dirPath, file);
-    const stat = await fs.lstat(full);
-    if (stat.isFile() && !file.includes('.') && (stat.mode & 0o111) !== 0) return full;
-  }
-  return null;
+  const appBaseName = appDir.replace(/-linux-[^-]+$/, '');
+  const binName = await findLinuxExecutable(dirPath, [appBaseName, path.basename(project)]);
+  return binName ? path.join(dirPath, binName) : null;
 }
 
 async function preview(projectInput, options = {}) {
@@ -2644,6 +2650,7 @@ module.exports = {
   buildNsisScript,
   buildLinuxDesktopEntry,
   generateUpdateManifest,
+  findLinuxExecutable,
   findPackagedExecutable,
   getAvailablePort,
   pruneElectronLocales,
