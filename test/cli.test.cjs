@@ -830,3 +830,52 @@ test('generates SHA-512 auto-update manifest and serves /__mantis dashboard', as
   const reloadRes = await fetch(`${forwarder.localUrl}/__mantis/reload`, { method: 'POST' });
   assert.equal(reloadRes.status, 200);
 });
+
+test('validates fileAssociations and declarative application menu in runtime config', async (t) => {
+  const project = await fixture({
+    'index.html': '<h1>Menu & Associations</h1>',
+    'mantis.config.json': JSON.stringify({
+      name: 'EditorApp',
+      fileAssociations: [
+        { ext: ['.MD', 'markdown'], name: 'Markdown Note', role: 'Editor' },
+      ],
+      menu: [
+        {
+          label: 'File',
+          submenu: [
+            { label: 'New Note', id: 'new-note', accelerator: 'CmdOrCtrl+N' },
+            { type: 'separator' },
+            { label: 'Quit', action: 'quit' },
+          ],
+        },
+        { role: 'editMenu' },
+      ],
+    }),
+  });
+  t.after(() => fs.rm(project, { recursive: true, force: true }));
+
+  const prepared = await prepare(project);
+  assert.deepEqual(prepared.fileAssociations, [
+    { ext: ['md', 'markdown'], name: 'Markdown Note', role: 'Editor' },
+  ]);
+  assert.equal(prepared.menu.length, 2);
+
+  const runtime = JSON.parse(await fs.readFile(path.join(prepared.generated, 'mantis.runtime.json'), 'utf8'));
+  assert.deepEqual(runtime.fileAssociations, [
+    { ext: ['md', 'markdown'], name: 'Markdown Note', role: 'Editor' },
+  ]);
+  assert.equal(runtime.menu[0].submenu[0].id, 'new-note');
+
+  const report = await doctor(project);
+  assert.equal(report.ok, true);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({
+    fileAssociations: [{ ext: 'bad ext!' }],
+  }));
+  await assert.rejects(prepare(project), /valid file extension/);
+
+  await fs.writeFile(path.join(project, 'mantis.config.json'), JSON.stringify({
+    menu: [{ label: 'Bad', action: 'unknownAction' }],
+  }));
+  await assert.rejects(prepare(project), /action must be one of/);
+});

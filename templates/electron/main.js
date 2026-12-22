@@ -15,7 +15,10 @@ const {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
+  powerMonitor,
+  powerSaveBlocker,
   protocol,
   safeStorage,
   screen,
@@ -85,6 +88,8 @@ let tray = null;
 let appOrigin = null;
 let isQuitting = false;
 let pendingDeepLink = extractDeepLinkFromArgv(process.argv);
+let pendingOpenFile = null;
+let displaySleepBlockerId = null;
 const registeredShortcuts = new Map();
 const openDatabases = new Map();
 let latestUpdateInfo = null;
@@ -172,6 +177,56 @@ function extractDeepLinkFromArgv(argv) {
   return argv.find((arg) => typeof arg === 'string' && arg.startsWith(prefix)) || null;
 }
 
+function getAllowedAssociationExtensions() {
+  if (!Array.isArray(runtime.fileAssociations)) return new Set();
+  const exts = new Set();
+  for (const assoc of runtime.fileAssociations) {
+    const list = Array.isArray(assoc?.ext) ? assoc.ext : [assoc?.ext];
+    for (const raw of list) {
+      if (typeof raw !== 'string') continue;
+      const cleaned = raw.trim().replace(/^\./, '').toLowerCase();
+      if (cleaned) exts.add(`.${cleaned}`);
+    }
+  }
+  return exts;
+}
+
+function extractLaunchFileFromArgv(argv) {
+  const allowedExts = getAllowedAssociationExtensions();
+  if (!allowedExts.size || !Array.isArray(argv)) return null;
+  const selfDir = path.resolve(__dirname);
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== 'string' || !arg || arg.startsWith('-')) continue;
+    if (runtime.protocol && arg.startsWith(`${runtime.protocol}://`)) continue;
+    const ext = path.extname(arg).toLowerCase();
+    if (!allowedExts.has(ext)) continue;
+    const resolved = path.resolve(arg);
+    if (resolved === selfDir || resolved.startsWith(selfDir + path.sep)) continue;
+    try {
+      if (fs.statSync(resolved).isFile()) return resolved;
+    } catch {}
+  }
+  return null;
+}
+
+function handleOpenFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return;
+  const allowedExts = getAllowedAssociationExtensions();
+  if (!allowedExts.size) return;
+  const ext = path.extname(filePath).toLowerCase();
+  if (!allowedExts.has(ext)) return;
+  const resolved = path.resolve(filePath);
+  grantDialogPath(resolved, false);
+  pendingOpenFile = resolved;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('mantis:open-file', resolved);
+  }
+}
+
 function handleDeepLink(url) {
   if (!url) return;
   pendingDeepLink = url;
@@ -183,7 +238,12 @@ function handleDeepLink(url) {
   }
 }
 
-if (runtime.singleInstance || runtime.protocol) {
+pendingOpenFile = extractLaunchFileFromArgv(process.argv);
+if (pendingOpenFile) {
+  grantDialogPath(pendingOpenFile, false);
+}
+
+if (runtime.singleInstance || runtime.protocol || getAllowedAssociationExtensions().size) {
   const locked = app.requestSingleInstanceLock();
   if (!locked) {
     app.quit();
@@ -191,8 +251,11 @@ if (runtime.singleInstance || runtime.protocol) {
   }
   app.on('second-instance', (_event, argv) => {
     const deepLink = extractDeepLinkFromArgv(argv);
+    const launchFile = extractLaunchFileFromArgv(argv);
     if (deepLink) {
       handleDeepLink(deepLink);
+    } else if (launchFile) {
+      handleOpenFile(launchFile);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
@@ -206,6 +269,13 @@ if (runtime.protocol) {
   app.on('open-url', (event, url) => {
     event.preventDefault();
     handleDeepLink(url);
+  });
+}
+
+if (getAllowedAssociationExtensions().size) {
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    handleOpenFile(filePath);
   });
 }
 
@@ -917,7 +987,66 @@ async function checkForUpdates() {
   return checkForUpdatesViaApi();
 }
 
+function getThemeState() {
+  return {
+    shouldUseDarkColors: Boolean(nativeTheme.shouldUseDarkColors),
+    themeSource: nativeTheme.themeSource || 'system',
+  };
+}
+
+function buildAppMenuTemplate(items) {
+  return items.map((item) => {
+    if (!item || typeof item !== 'object') return { type: 'separator' };
+    if (item.type === 'separator') return { type: 'separator' };
+    if (item.role && !Array.isArray(item.submenu)) {
+      const entry = { role: String(item.role) };
+      if (item.label) entry.label = String(item.label);
+      if (item.accelerator) entry.accelerator = String(item.accelerator);
+      return entry;
+    }
+    const entry = {
+      label: String(item.label ?? ''),
+      enabled: item.enabled !== false,
+      ...(item.accelerator ? { accelerator: String(item.accelerator) } : {}),
+    };
+    if (item.type === 'checkbox' || item.type === 'radio' || item.type === 'submenu') {
+      entry.type = item.type;
+      if (item.type === 'checkbox' || item.type === 'radio') {
+        entry.checked = Boolean(item.checked);
+      }
+    }
+    if (Array.isArray(item.submenu)) {
+      entry.submenu = buildAppMenuTemplate(item.submenu);
+    } else if (item.action === 'quit') {
+      entry.click = () => { isQuitting = true; app.quit(); };
+    } else if (item.action === 'reload') {
+      entry.click = () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload(); };
+    } else if (item.action === 'devtools') {
+      entry.click = () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.toggleDevTools(); };
+    } else if (item.action === 'toggleFullscreen') {
+      entry.click = () => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setFullScreen(!mainWindow.isFullScreen());
+      };
+    } else if (item.action === 'minimize') {
+      entry.click = () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize(); };
+    } else if (item.action === 'close') {
+      entry.click = () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); };
+    } else {
+      entry.click = (menuItem) => sendToMain('mantis:menu:click', {
+        id: item.id || entry.label,
+        label: entry.label,
+        ...(entry.type === 'checkbox' || entry.type === 'radio' ? { checked: Boolean(menuItem?.checked) } : {}),
+      });
+    }
+    return entry;
+  });
+}
+
 function setupDefaultMenu() {
+  if (Array.isArray(runtime.menu) && runtime.menu.length) {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(buildAppMenuTemplate(runtime.menu)));
+    return;
+  }
   if (process.platform === 'darwin') {
     const template = [
       { role: 'appMenu' },
@@ -1191,6 +1320,22 @@ function registerIpc() {
   ipcMain.handle('mantis:app:getLaunchUrl', (event) => {
     assertTrusted(event);
     return pendingDeepLink;
+  });
+
+  ipcMain.handle('mantis:app:getLaunchFile', (event) => {
+    assertTrusted(event);
+    return pendingOpenFile;
+  });
+
+  ipcMain.handle('mantis:app:getAutoLaunch', (event) => {
+    assertTrusted(event);
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  });
+
+  ipcMain.handle('mantis:app:setAutoLaunch', (event, enabled) => {
+    assertTrusted(event);
+    app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+    return Boolean(app.getLoginItemSettings().openAtLogin);
   });
 
   ipcMain.handle('mantis:app:quit', (event) => {
@@ -1716,6 +1861,106 @@ function registerIpc() {
     }
   });
 
+  ipcMain.handle('mantis:db:tables', (event, dbName) => {
+    assertTrusted(event);
+    const db = getDatabase(dbName);
+    const rows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all();
+    return rows.map((row) => row.name);
+  });
+
+  ipcMain.handle('mantis:db:migrate', (event, migrations, dbName) => {
+    assertTrusted(event);
+    if (!Array.isArray(migrations)) {
+      throw new Error('Migrations must be an array of { version, sql, name? }.');
+    }
+    const normalized = migrations.map((m) => {
+      if (!m || typeof m !== 'object') {
+        throw new Error('Each migration must be an object { version, sql, name? }.');
+      }
+      if (!Number.isSafeInteger(m.version) || m.version < 1) {
+        throw new Error('Migration version must be a positive safe integer.');
+      }
+      assertSafeSql(m.sql);
+      return { version: m.version, sql: m.sql };
+    });
+    normalized.sort((a, b) => a.version - b.version);
+    for (let i = 1; i < normalized.length; i += 1) {
+      if (normalized[i].version === normalized[i - 1].version) {
+        throw new Error(`Duplicate migration version: ${normalized[i].version}`);
+      }
+    }
+
+    const db = getDatabase(dbName);
+    const previousVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    const pending = normalized.filter((m) => m.version > previousVersion);
+    if (!pending.length) {
+      return { previousVersion, currentVersion: previousVersion, applied: [] };
+    }
+
+    const applied = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const m of pending) {
+        db.exec(m.sql);
+        db.exec(`PRAGMA user_version = ${m.version};`);
+        applied.push(m.version);
+      }
+      db.exec('COMMIT');
+      return { previousVersion, currentVersion: applied[applied.length - 1], applied };
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  });
+
+  ipcMain.handle('mantis:menu:set', (event, items) => {
+    assertTrusted(event);
+    if (items === null) {
+      setupDefaultMenu();
+      return true;
+    }
+    if (!Array.isArray(items)) {
+      throw new Error('Menu items must be an array or null.');
+    }
+    if (!items.length && process.platform !== 'darwin') {
+      Menu.setApplicationMenu(null);
+      return true;
+    }
+    Menu.setApplicationMenu(Menu.buildFromTemplate(buildAppMenuTemplate(items)));
+    return true;
+  });
+
+  ipcMain.handle('mantis:theme:get', (event) => {
+    assertTrusted(event);
+    return getThemeState();
+  });
+
+  ipcMain.handle('mantis:theme:setSource', (event, source) => {
+    assertTrusted(event);
+    if (!['system', 'light', 'dark'].includes(source)) {
+      throw new Error('Theme source must be "system", "light", or "dark".');
+    }
+    nativeTheme.themeSource = source;
+    return getThemeState();
+  });
+
+  ipcMain.handle('mantis:power:preventDisplaySleep', (event, enabled) => {
+    assertTrusted(event);
+    if (Boolean(enabled)) {
+      if (displaySleepBlockerId === null || !powerSaveBlocker.isStarted(displaySleepBlockerId)) {
+        displaySleepBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+      }
+      return true;
+    }
+    if (displaySleepBlockerId !== null && powerSaveBlocker.isStarted(displaySleepBlockerId)) {
+      powerSaveBlocker.stop(displaySleepBlockerId);
+      displaySleepBlockerId = null;
+    }
+    return false;
+  });
+
   ipcMain.handle('mantis:shortcuts:register', (event, accelerator, id) => {
     assertTrusted(event);
     if (typeof accelerator !== 'string' || !accelerator.trim()) {
@@ -2022,6 +2267,12 @@ app.whenReady().then(async () => {
   setupTray();
   registerIpc();
 
+  nativeTheme.on('updated', () => sendToMain('mantis:theme:change', getThemeState()));
+  powerMonitor.on('suspend', () => sendToMain('mantis:power:suspend', {}));
+  powerMonitor.on('resume', () => sendToMain('mantis:power:resume', {}));
+  powerMonitor.on('lock-screen', () => sendToMain('mantis:power:lock', {}));
+  powerMonitor.on('unlock-screen', () => sendToMain('mantis:power:unlock', {}));
+
   const userMainPath = path.join(__dirname, 'user-main.cjs');
   const buildUserContext = () => ({
     app,
@@ -2075,6 +2326,10 @@ app.on('before-quit', () => {
 });
 app.on('will-quit', () => {
   isQuitting = true;
+  if (displaySleepBlockerId !== null && powerSaveBlocker.isStarted(displaySleepBlockerId)) {
+    try { powerSaveBlocker.stop(displaySleepBlockerId); } catch {}
+    displaySleepBlockerId = null;
+  }
   try { globalShortcut.unregisterAll(); } catch {}
   registeredShortcuts.clear();
   closeAllDatabases();

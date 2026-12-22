@@ -499,6 +499,79 @@ function validateProtocol(raw) {
   return raw;
 }
 
+const FILE_ASSOCIATION_ROLES = new Set(['Editor', 'Viewer', 'Shell', 'None']);
+
+function validateFileAssociations(raw) {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw)) throw new Error('fileAssociations must be an array');
+  if (!raw.length) return null;
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`fileAssociations[${idx}] must be an object`);
+    }
+    const rawExts = Array.isArray(item.ext) ? item.ext : [item.ext];
+    const exts = rawExts
+      .map((ext) => (typeof ext === 'string' ? ext.trim().replace(/^\./, '').toLowerCase() : ''))
+      .filter(Boolean);
+    if (!exts.length || exts.some((e) => !/^[a-z0-9][a-z0-9-]{0,31}$/.test(e))) {
+      throw new Error(`fileAssociations[${idx}].ext must be a valid file extension or array of extensions`);
+    }
+    const role = item.role || 'Editor';
+    if (!FILE_ASSOCIATION_ROLES.has(role)) {
+      throw new Error(`fileAssociations[${idx}].role must be one of: ${[...FILE_ASSOCIATION_ROLES].join(', ')}`);
+    }
+    const name = typeof item.name === 'string' && item.name.trim()
+      ? item.name.trim()
+      : `${exts[0].toUpperCase()} File`;
+    return { ext: exts, name, role };
+  });
+}
+
+const APP_MENU_ACTIONS = new Set(['quit', 'reload', 'devtools', 'toggleFullscreen', 'minimize', 'close', 'event']);
+const APP_MENU_TYPES = new Set(['normal', 'separator', 'checkbox', 'radio', 'submenu']);
+
+function validateAppMenuItems(items, pathLabel = 'menu') {
+  if (!Array.isArray(items)) throw new Error(`${pathLabel} must be an array`);
+  return items.map((item, idx) => {
+    const labelPath = `${pathLabel}[${idx}]`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`${labelPath} must be an object`);
+    }
+    if (item.type === 'separator') return { type: 'separator' };
+    if (item.type !== undefined && !APP_MENU_TYPES.has(item.type)) {
+      throw new Error(`${labelPath}.type must be one of: ${[...APP_MENU_TYPES].join(', ')}`);
+    }
+    if (item.action !== undefined && !APP_MENU_ACTIONS.has(item.action)) {
+      throw new Error(`${labelPath}.action must be one of: ${[...APP_MENU_ACTIONS].join(', ')}`);
+    }
+    if (item.role !== undefined && (typeof item.role !== 'string' || !item.role.trim())) {
+      throw new Error(`${labelPath}.role must be a non-empty string`);
+    }
+    if (!item.role && (typeof item.label !== 'string' || !item.label.trim())) {
+      throw new Error(`${labelPath}.label must be a non-empty string`);
+    }
+    const out = {};
+    if (item.type) out.type = item.type;
+    if (item.role) out.role = item.role;
+    if (item.label) out.label = item.label;
+    if (item.id !== undefined) out.id = String(item.id);
+    if (item.accelerator !== undefined) out.accelerator = String(item.accelerator);
+    if (item.enabled !== undefined) out.enabled = Boolean(item.enabled);
+    if (item.checked !== undefined) out.checked = Boolean(item.checked);
+    if (item.action) out.action = item.action;
+    if (item.submenu !== undefined) {
+      out.submenu = validateAppMenuItems(item.submenu, `${labelPath}.submenu`);
+    }
+    return out;
+  });
+}
+
+function validateAppMenu(raw) {
+  if (raw === undefined) return null;
+  const parsed = validateAppMenuItems(raw, 'menu');
+  return parsed.length ? parsed : null;
+}
+
 function validateUpdaterConfig(raw) {
   if (!raw) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('updater must be an object');
@@ -852,6 +925,8 @@ async function writeGenerated(project, name, version, identifier, frontend, back
     tray: options.tray || null,
     singleInstance: Boolean(options.singleInstance),
     protocol: options.protocol || null,
+    ...(options.fileAssociations?.length ? { fileAssociations: options.fileAssociations } : {}),
+    ...(options.menu?.length ? { menu: options.menu } : {}),
     updater: options.updater || null,
     ...(options.splash !== undefined ? { splash: options.splash } : {}),
     devUrl: options.devUrl || null,
@@ -963,6 +1038,8 @@ async function prepare(projectInput, prepareOptions = {}) {
   const allowedOrigins = validateAllowedOrigins(config.allowedOrigins);
   const tray = validateTrayConfig(config.tray, name);
   const protocol = validateProtocol(config.protocol);
+  const fileAssociations = validateFileAssociations(config.fileAssociations);
+  const appMenu = validateAppMenu(config.menu);
   const updater = validateUpdaterConfig(config.updater);
   const locales = validateLocalesConfig(config.locales);
   const signing = validateSigningConfig(config.signing);
@@ -1042,6 +1119,8 @@ async function prepare(projectInput, prepareOptions = {}) {
     tray,
     singleInstance: Boolean(config.singleInstance),
     protocol,
+    fileAssociations,
+    menu: appMenu,
     updater,
     icon: config.icon,
     devUrl: prepareOptions.mode === 'dev' ? devUrl : undefined,
@@ -1061,6 +1140,8 @@ async function prepare(projectInput, prepareOptions = {}) {
     allowedOrigins,
     tray,
     protocol,
+    fileAssociations,
+    menu: appMenu,
     updater,
     locales,
     signing,
@@ -1664,6 +1745,16 @@ async function build(projectInput, outOrOptions) {
     if (prepared.protocol) {
       packOptions.protocols = [{ name: `${prepared.name} URL`, schemes: [prepared.protocol] }];
     }
+    if (prepared.fileAssociations?.length && targetPlatform === 'darwin') {
+      packOptions.extendInfo = {
+        ...(packOptions.extendInfo || {}),
+        CFBundleDocumentTypes: prepared.fileAssociations.map((assoc) => ({
+          CFBundleTypeName: assoc.name,
+          CFBundleTypeExtensions: assoc.ext,
+          CFBundleTypeRole: assoc.role,
+        })),
+      };
+    }
     if (prepared.updater) {
       packOptions.extraResource = [path.join(prepared.generated, 'app-update.yml')];
     }
@@ -1933,6 +2024,8 @@ async function doctor(projectInput = '.') {
       validateAllowedOrigins(config.allowedOrigins);
       validateTrayConfig(config.tray, name);
       validateProtocol(config.protocol);
+      validateFileAssociations(config.fileAssociations);
+      validateAppMenu(config.menu);
       validateUpdaterConfig(config.updater);
       validateLocalesConfig(config.locales);
       validateSigningConfig(config.signing);

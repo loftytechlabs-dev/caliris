@@ -19,6 +19,28 @@
     "devUrl": { "type": "string", "format": "uri" },
     "singleInstance": { "type": "boolean" },
     "protocol": { "type": "string", "pattern": "^[a-z][a-z0-9+.-]*$" },
+    "fileAssociations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ext"],
+        "properties": {
+          "ext": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+            ]
+          },
+          "name": { "type": "string", "minLength": 1 },
+          "role": { "enum": ["Editor", "Viewer", "Shell", "None"] }
+        }
+      }
+    },
+    "menu": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
     "installer": { "type": "boolean" },
     "allowedOrigins": {
       "type": "array",

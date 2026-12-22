@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Node.js-22.12%2B-3ddc97?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.12+" />
   <img src="https://img.shields.io/badge/Electron-45.8.2-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 45.8.2" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-1f2937?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Tests-28%20passing-3ddc97?style=flat-square" alt="28 passing tests" />
+  <img src="https://img.shields.io/badge/Tests-29%20passing-3ddc97?style=flat-square" alt="29 passing tests" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
@@ -110,7 +110,7 @@ Measured cleanly after a full cache wipe (with prebuilt Electron binary cached l
   - **Locale pruning** trims unused `.lproj`/`.pak` locales by default (`locales: ["en"]`), keeping packaged macOS `.app` bundles at `259–261M` and `.dmg` installers at `132.4 MB`.
   - **Backend bundling** compacts Express dependencies from `3.9M` `node_modules` into a single `1.14–1.15 MB` `mantis-server.cjs` while unpacking native `.node` addons in `app.asar.unpacked/backend`.
   - **Security fuses (`@electron/fuses`):** Verified on every built `.app` — `EnableCookieEncryption`, `EnableEmbeddedAsarIntegrityValidation`, and `OnlyLoadAppFromAsar` enabled; `EnableNodeOptionsEnvironmentVariable` and `EnableNodeCliInspectArguments` disabled; `RunAsNode` disabled for frontend-only and sidecar apps (enabled only for Node `backend.entry` workers).
-  - **Automated verification:** **28/28 unit/CLI tests** (`npm test` in `~3.8s`) + packaged smoke tests across all examples (`scripts/ci-smoke.cjs`) pass.
+  - **Automated verification:** **29/29 unit/CLI tests** (`npm test` in `~3.8s`) + packaged smoke tests across all examples (`scripts/ci-smoke.cjs`) pass.
 
 ---
 
@@ -177,10 +177,13 @@ Every Mantis app runs with `contextIsolation: true`, `nodeIntegration: false`, `
 
 TypeScript declarations and `defineConfig` typing are included at [types/mantis.d.ts](types/mantis.d.ts) (`mantis-desktop/types`) for both `window.mantis` and `mantis.config.ts` (Mantis supports `.json`, `.ts`, `.mts`, `.mjs`, `.cjs`, and `.js` config files).
 
-- **App & Deep Links (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `setBadgeCount(n)`, `quit()`
+- **App, Auto-Launch & File Associations (`window.mantis.app`):** `info()`, `getLaunchUrl()`, `onOpenUrl(cb)`, `getLaunchFile()`, `onOpenFile(cb)`, `getAutoLaunch()`, `setAutoLaunch(bool)`, `setBadgeCount(n)`, `quit()` *(files opened via OS "Open With" are automatically granted scoped `window.mantis.fs` read/write access)*
+- **Application Menu (`window.mantis.menu`):** `set(items)`, `onClick(cb)` *(configurable in `mantis.config` or dynamically at runtime)*
+- **Theme Sync (`window.mantis.theme`):** `get()`, `setSource('system'|'light'|'dark')`, `onChange(cb)` *(synced with Electron `nativeTheme`)*
+- **Power & Sleep (`window.mantis.power`):** `preventDisplaySleep(bool)`, `onSuspend(cb)`, `onResume(cb)`, `onLockScreen(cb)`, `onUnlockScreen(cb)`
 - **Window (`window.mantis.window`):** `setTitle(title)`, `minimize()`, `maximize()`, `unmaximize()`, `toggleMaximize()`, `close()`, `setFullscreen(bool)`, `isMaximized()`, `isFocused()`, `isFullscreen()`, `setProgressBar(progress)`, `onFocus(cb)`, `onBlur(cb)`, `onMaximizeChange(cb)` *(for frameless window dragging in Chromium, use CSS `-webkit-app-region: drag`; `startDragging()` is kept as a compatibility no-op)*
 - **Multi-Window (`window.mantis.windows`):** `open(options)`, `list()`, `focus(id)`, `close(id)`, `send(targetId, channel, payload)`, `onMessage(cb)` *(shares `window.mantis` across same-origin secondary windows and supports `'main'`, `<id>`, or `'all'` messaging)*
-- **SQLite Database (`window.mantis.db`):** `exec(sql, dbName?)`, `query(sql, params?, dbName?)`, `get(sql, params?, dbName?)`, `run(sql, params?, dbName?)`, `transaction(statements, dbName?)` *(powered by Electron 45 `node:sqlite`, WAL mode, `ATTACH DATABASE` blocked)*
+- **SQLite Database (`window.mantis.db`):** `exec(sql, dbName?)`, `query(sql, params?, dbName?)`, `get(sql, params?, dbName?)`, `run(sql, params?, dbName?)`, `transaction(statements, dbName?)`, `tables(dbName?)`, `migrate(migrations, dbName?)` *(powered by Electron 45 `node:sqlite`, WAL mode, `PRAGMA user_version` schema migrations, `ATTACH DATABASE` blocked)*
 - **Encrypted Keychain (`window.mantis.secureStore`):** `isAvailable()`, `get(key)`, `set(key, value)`, `delete(key)`, `keys()`, `clear()` *(uses Electron `safeStorage` OS encryption)*
 - **Global Shortcuts (`window.mantis.shortcuts`):** `register(accelerator, id?)`, `unregister(accelerator)`, `unregisterAll()`, `isRegistered(accelerator)`, `onTrigger(cb)`
 - **Dialogs (`window.mantis.dialog`):** `openFile(options)`, `saveFile(options)`, `message(options)`
@@ -210,6 +213,13 @@ Most projects need zero configuration. Run `mantis init`, `mantis create`, or ad
   "devUrl": "http://localhost:5173",
   "singleInstance": true,
   "protocol": "myapp",
+  "fileAssociations": [
+    { "ext": ["md", "markdown"], "name": "Markdown Document", "role": "Editor" }
+  ],
+  "menu": [
+    { "label": "File", "submenu": [{ "label": "New", "id": "new", "accelerator": "CmdOrCtrl+N" }, { "label": "Quit", "action": "quit" }] },
+    { "role": "editMenu" }
+  ],
   "installer": true,
   "locales": ["en"],
   "signing": {

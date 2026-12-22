@@ -110,6 +110,41 @@ export interface MantisDbStatement {
   params?: unknown[] | Record<string, unknown>;
 }
 
+export interface MantisDbMigration {
+  version: number;
+  sql: string;
+  name?: string;
+}
+
+export interface MantisDbMigrateResult {
+  previousVersion: number;
+  currentVersion: number;
+  applied: number[];
+}
+
+export interface MantisFileAssociation {
+  ext: string | string[];
+  name?: string;
+  role?: 'Editor' | 'Viewer' | 'Shell' | 'None';
+}
+
+export interface MantisMenuItem {
+  id?: string;
+  label?: string;
+  type?: 'normal' | 'separator' | 'checkbox' | 'radio' | 'submenu';
+  role?: string;
+  accelerator?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  action?: 'quit' | 'reload' | 'devtools' | 'toggleFullscreen' | 'minimize' | 'close' | 'event';
+  submenu?: MantisMenuItem[];
+}
+
+export interface MantisThemeState {
+  shouldUseDarkColors: boolean;
+  themeSource: 'system' | 'light' | 'dark';
+}
+
 export interface MantisShortcutEvent {
   accelerator: string;
   id: string;
@@ -138,6 +173,8 @@ export interface MantisConfig {
   devUrl?: string;
   singleInstance?: boolean;
   protocol?: string;
+  fileAssociations?: MantisFileAssociation[];
+  menu?: MantisMenuItem[];
   installer?: boolean;
   allowedOrigins?: string[];
   splash?: boolean | {
@@ -214,6 +251,10 @@ export interface MantisBridge {
     info(): Promise<MantisAppInfo>;
     getLaunchUrl(): Promise<string | null>;
     onOpenUrl(callback: (url: string) => void): Unsubscribe;
+    getLaunchFile(): Promise<string | null>;
+    onOpenFile(callback: (filePath: string) => void): Unsubscribe;
+    getAutoLaunch(): Promise<boolean>;
+    setAutoLaunch(enabled: boolean): Promise<boolean>;
     setBadgeCount(count: number): Promise<boolean>;
     quit(): Promise<void>;
   };
@@ -276,6 +317,24 @@ export interface MantisBridge {
     run(sql: string, params?: unknown[] | Record<string, unknown>, dbName?: string): Promise<MantisDbRunResult>;
     exec(sql: string, dbName?: string): Promise<boolean>;
     transaction(statements: MantisDbStatement[], dbName?: string): Promise<MantisDbRunResult[]>;
+    tables(dbName?: string): Promise<string[]>;
+    migrate(migrations: MantisDbMigration[], dbName?: string): Promise<MantisDbMigrateResult>;
+  };
+  readonly menu: {
+    set(items: MantisMenuItem[]): Promise<boolean>;
+    onClick(callback: (payload: { id: string; label: string; checked?: boolean }) => void): Unsubscribe;
+  };
+  readonly theme: {
+    get(): Promise<MantisThemeState>;
+    setSource(source: 'system' | 'light' | 'dark'): Promise<MantisThemeState>;
+    onChange(callback: (state: MantisThemeState) => void): Unsubscribe;
+  };
+  readonly power: {
+    preventDisplaySleep(enabled: boolean): Promise<boolean>;
+    onSuspend(callback: () => void): Unsubscribe;
+    onResume(callback: () => void): Unsubscribe;
+    onLockScreen(callback: () => void): Unsubscribe;
+    onUnlockScreen(callback: () => void): Unsubscribe;
   };
   readonly shortcuts: {
     register(accelerator: string, id?: string): Promise<boolean>;
