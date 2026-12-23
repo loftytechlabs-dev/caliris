@@ -1624,15 +1624,16 @@ const LINUX_HELPER_BINARIES = new Set(['chrome-sandbox', 'chrome_crashpad_handle
 
 async function findLinuxExecutable(dirPath, preferredNames = []) {
   const files = await fs.readdir(dirPath);
+  const isExecutableFile = (st) => Boolean(st?.isFile() && (process.platform === 'win32' || (st.mode & 0o111) !== 0));
   for (const name of preferredNames) {
     if (!name || !files.includes(name)) continue;
     const st = await fs.lstat(path.join(dirPath, name)).catch(() => null);
-    if (st?.isFile() && (st.mode & 0o111) !== 0) return name;
+    if (isExecutableFile(st)) return name;
   }
   for (const file of files) {
     if (LINUX_HELPER_BINARIES.has(file) || file.startsWith('lib') || file.endsWith('.so') || file.includes('.')) continue;
     const st = await fs.lstat(path.join(dirPath, file)).catch(() => null);
-    if (st?.isFile() && (st.mode & 0o111) !== 0) return file;
+    if (isExecutableFile(st)) return file;
   }
   return null;
 }

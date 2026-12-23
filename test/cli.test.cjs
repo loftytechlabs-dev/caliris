@@ -365,7 +365,6 @@ test('caliris-guard.cjs enforces x-caliris-token on external requests while allo
       });
     `,
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const { spawn } = require('node:child_process');
   const token = 'test-secret-token';
@@ -373,19 +372,22 @@ test('caliris-guard.cjs enforces x-caliris-token on external requests while allo
     env: { ...process.env, CALIRIS_AUTH_TOKEN: token },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  t.after(() => new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(resolve, 2000);
-    timer.unref();
-    child.once('close', () => {
-      clearTimeout(timer);
-      resolve();
+  t.after(async () => {
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 2000);
+      timer.unref();
+      child.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try { child.kill('SIGKILL'); } catch { resolve(); }
     });
-    try { child.kill('SIGKILL'); } catch { resolve(); }
-  }));
+    await fs.rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const port = await new Promise((resolve, reject) => {
     let buf = '';
@@ -640,11 +642,13 @@ test('mobile port forwarder serves static app with mobile shim, port fallback, a
   const project = await fixture({
     'index.html': '<!doctype html><html><body><h1>Phone Ready</h1></body></html>',
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const prepared = await prepare(project);
   const forwarder = await startMobileForwarder(prepared, { port: busyPort });
-  t.after(() => forwarder.close());
+  t.after(async () => {
+    await forwarder.close();
+    await fs.rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   assert.notEqual(forwarder.port, busyPort);
   const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
@@ -677,11 +681,6 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
     socket.end();
   });
   await new Promise((resolve) => upstreamDev.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    http.globalAgent.destroy();
-    upstreamDev.closeAllConnections?.();
-    await new Promise((resolve) => upstreamDev.close(() => resolve()));
-  });
 
   const project = await fixture({
     'package.json': JSON.stringify({
@@ -699,7 +698,6 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
       srv.listen(Number(process.env.PORT), '127.0.0.1');
     `,
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const devUrl = `http://127.0.0.1:${upstreamDev.address().port}`;
   const prepared = await prepare(project, { mode: 'dev', url: devUrl });
@@ -710,7 +708,13 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
     manageBackend: true,
     electronBin: require('electron'),
   });
-  t.after(() => forwarder.close());
+  t.after(async () => {
+    await forwarder.close();
+    http.globalAgent.destroy();
+    upstreamDev.closeAllConnections?.();
+    await new Promise((resolve) => upstreamDev.close(() => resolve()));
+    await fs.rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const html = await fetch(`${forwarder.localUrl}/`).then((r) => r.text());
   assert.match(html, new RegExp(`Dev:127\\.0\\.0\\.1:${upstreamDev.address().port}`));
@@ -847,7 +851,6 @@ test('generates SHA-512 auto-update manifest and serves /__caliris dashboard', a
       updater: { github: 'acme/dashapp' },
     }),
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const outDir = path.join(project, 'out-mac');
   await fs.mkdir(outDir, { recursive: true });
@@ -863,7 +866,10 @@ test('generates SHA-512 auto-update manifest and serves /__caliris dashboard', a
 
   const prepared = await prepare(project);
   const forwarder = await startMobileForwarder(prepared, { port: 0 });
-  t.after(() => forwarder.close());
+  t.after(async () => {
+    await forwarder.close();
+    await fs.rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const dashHtml = await fetch(`${forwarder.localUrl}/__caliris`).then((r) => r.text());
   assert.match(dashHtml, /Caliris Dev Dashboard/);
@@ -937,7 +943,6 @@ test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer ent
       db: { name: 'notesdb', migrationsDir: 'migrations' },
     }),
   });
-  t.after(() => fs.rm(project, { recursive: true, force: true }));
 
   const prepared = await prepare(project);
   assert.equal(prepared.db.name, 'notesdb');
@@ -954,13 +959,16 @@ test('loads migrations/*.sql, emits Windows/Linux fileAssociations installer ent
   assert.match(linux.mimeXml, /<glob pattern="\*\.mynote"\/>/);
 
   const dbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'caliris-db-insp-'));
-  t.after(() => fs.rm(dbDir, { recursive: true, force: true }));
   const db = new DatabaseSync(path.join(dbDir, 'notesdb.db'));
   db.exec('PRAGMA user_version = 2; CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes (body) VALUES (\'hello db inspector\');');
   db.close();
 
   const forwarder = await startMobileForwarder(prepared, { port: 0, databasesDir: dbDir });
-  t.after(() => forwarder.close());
+  t.after(async () => {
+    await forwarder.close();
+    await fs.rm(dbDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await fs.rm(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
 
   const insp = await fetch(`${forwarder.localUrl}/__caliris/api/db?db=notesdb&table=notes`).then((r) => r.json());
   assert.deepEqual(insp.dbs, ['notesdb']);
