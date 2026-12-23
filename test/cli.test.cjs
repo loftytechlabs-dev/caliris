@@ -983,3 +983,20 @@ test('rejects invalid migration filenames and duplicate versions', async (t) => 
   await fs.writeFile(path.join(project, 'migrations', '1_b.sql'), 'SELECT 2;');
   await assert.rejects(prepare(project), /Duplicate migration version/);
 });
+
+test.after(() => {
+  const dumpTimer = setTimeout(() => {
+    const handles = process._getActiveHandles().map((h) => ({
+      type: h?.constructor?.name || typeof h,
+      fd: h?.fd,
+      localPort: h?.localPort,
+      remotePort: h?.remotePort,
+      spawnfile: h?.spawnfile,
+      pid: h?.pid,
+    }));
+    const reqs = process._getActiveRequests().map((r) => r?.constructor?.name || typeof r);
+    console.error('DANGLING_HANDLES_AFTER_TESTS:', JSON.stringify({ handles, reqs }));
+    process.exit(1);
+  }, 15000);
+  dumpTimer.unref();
+});
