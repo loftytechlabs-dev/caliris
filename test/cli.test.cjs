@@ -373,7 +373,19 @@ test('caliris-guard.cjs enforces x-caliris-token on external requests while allo
     env: { ...process.env, CALIRIS_AUTH_TOKEN: token },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  t.after(() => { if (!child.killed) child.kill('SIGKILL'); });
+  t.after(() => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 2000);
+    timer.unref();
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try { child.kill('SIGKILL'); } catch { resolve(); }
+  }));
 
   const port = await new Promise((resolve, reject) => {
     let buf = '';
@@ -401,7 +413,7 @@ test('getAvailablePort returns preferred port when free and switches when occupi
   const net = require('node:net');
   const blocker = net.createServer();
   await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
-  t.after(() => blocker.close());
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
 
   const occupiedPort = blocker.address().port;
   const fallbackPort = await getAvailablePort(occupiedPort);
@@ -622,7 +634,7 @@ test('mobile port forwarder serves static app with mobile shim, port fallback, a
   const net = require('node:net');
   const blocker = net.createServer();
   await new Promise((resolve) => blocker.listen(0, '0.0.0.0', resolve));
-  t.after(() => blocker.close());
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
   const busyPort = blocker.address().port;
 
   const project = await fixture({
@@ -665,7 +677,11 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
     socket.end();
   });
   await new Promise((resolve) => upstreamDev.listen(0, '127.0.0.1', resolve));
-  t.after(() => upstreamDev.close());
+  t.after(async () => {
+    http.globalAgent.destroy();
+    upstreamDev.closeAllConnections?.();
+    await new Promise((resolve) => upstreamDev.close(() => resolve()));
+  });
 
   const project = await fixture({
     'package.json': JSON.stringify({
@@ -709,8 +725,14 @@ test('mobile port forwarder proxies backend + devUrl HTTP and WebSocket upgrades
     });
     let buf = '';
     client.on('data', (chunk) => { buf += chunk.toString('utf8'); });
-    client.on('end', () => resolve(buf));
-    client.on('error', reject);
+    client.on('end', () => {
+      client.destroy();
+      resolve(buf);
+    });
+    client.on('error', (err) => {
+      client.destroy();
+      reject(err);
+    });
   });
   assert.match(wsPayload, /101 Switching Protocols/);
   assert.match(wsPayload, /WS_OK/);
